@@ -17,10 +17,8 @@
 
 #include <cstddef>
 #include <functional>
-#include <vector>
 
 #include "absl/status/statusor.h"
-#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "ginger/build_progress.h"
 #include "ginger/graph/flat_graph.h"
@@ -81,11 +79,11 @@ void InsertBatch(absl::Span<const GingerNodeId> batch, FlatGraph& graph,
 //   `compute_distances`: A function that takes a `GingerNodeId` (the query
 //     point) and a span of `DistanceAndId`s (the candidates) and, for each
 //     candidate, sets its `distance` field in place to the distance between
-//     the query point and the candidate's `id`.
+//     the query point and the candidate's `id`. Must not be empty.
 //
 // Returns:
 //   An `absl::StatusOr<FlatGraph>` containing the built index on success,
-//   or an error status if the provided `config` is invalid.
+//   or an error status if `num_points` or `config` is invalid.
 //
 // TODO: add deterministic tests for BuildVamanaIndex.
 absl::StatusOr<FlatGraph> BuildVamanaIndex(
@@ -95,7 +93,8 @@ absl::StatusOr<FlatGraph> BuildVamanaIndex(
     std::function<void(const IndexBuildProgress&)> progress_callback = nullptr);
 
 // Same as above, but polls `is_cancelled` between batches and returns a
-// `CancelledError` once it returns true.
+// `CancelledError` once it returns true. An empty `is_cancelled` is treated as
+// never cancelled. `compute_distances` must not be empty.
 absl::StatusOr<FlatGraph> BuildVamanaIndex(
     GingerNodeId num_points, VamanaConfig config,
     std::function<void(GingerNodeId, absl::Span<DistanceAndId>)>

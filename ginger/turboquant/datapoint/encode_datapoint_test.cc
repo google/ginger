@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <utility>
 #include <vector>
@@ -29,6 +30,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "ginger/turboquant/codebooks/codebooks.h"
+#include "ginger/turboquant/codebooks/uniform_grid.h"
 #include "ginger/turboquant/layout/norm_storage.h"
 #include "ginger/turboquant/rotation/rotation.h"
 #include "hwy/base.h"
@@ -95,8 +97,10 @@ TEST(EncodeDatapointTest, ThreeBitPrefixKeepsFourBitDotProductBias) {
             extra_bits > 0 ? GetExtraPrecisionBytes(dim, extra_bits, prefix)
                            : 0);
         const auto res = internal::EncodeDatapointStructured(
-            x, absl::MakeSpan(codes), quantization_bits, absl::MakeSpan(extra),
-            dim, dim / 2, turboslice_dim, rotation, prefix);
+            x, absl::MakeSpan(codes), absl::MakeSpan(extra), dim, dim / 2,
+            turboslice_dim, rotation,
+            {.quantization_bits = quantization_bits,
+             .has_3bit_prefix = prefix});
         ASSERT_OK(res);
         scale_4plusk[prefix] = res->norm_scaling_factor_4plusk;
         full_ratio[prefix] += res->norm_scaling_factor_4bit *
@@ -165,10 +169,12 @@ TEST(EncodeDatapointTest, ThreeBitPrefixByteLayout) {
       extra[prefix].resize(
           extra_bits > 0 ? GetExtraPrecisionBytes(dim, extra_bits, prefix) : 0);
       ASSERT_OK_AND_ASSIGN(
-          auto res, internal::EncodeDatapointStructured(
-                        x, absl::MakeSpan(codes[prefix]), 4 + extra_bits,
-                        absl::MakeSpan(extra[prefix]), dim, dim / 2,
-                        /*turboslice_dimensionality=*/0, rotation, prefix));
+          auto res,
+          internal::EncodeDatapointStructured(
+              x, absl::MakeSpan(codes[prefix]), absl::MakeSpan(extra[prefix]),
+              dim, dim / 2, /*turboslice_dimensionality=*/0, rotation,
+              {.quantization_bits = 4 + extra_bits,
+               .has_3bit_prefix = prefix}));
       scale_4plusk[prefix] = res.norm_scaling_factor_4plusk;
     }
     const std::vector<uint8_t>& plain = codes[false];
@@ -206,18 +212,18 @@ TEST(EncodeDatapointTest, ThreeBitPrefixRejectsInvalidArguments) {
   // Extra span without the kPrefixLowBitBytes.
   EXPECT_THAT(
       internal::EncodeDatapointStructured(
-          x, absl::MakeSpan(codes), 4 + extra_bits,
+          x, absl::MakeSpan(codes),
           absl::MakeSpan(extra).first(GetExtraPrecisionBytes(dim, extra_bits)),
           dim, dim / 2, /*turboslice_dimensionality=*/0, rotation,
-          /*has_3bit_prefix=*/true),
+          {.quantization_bits = 4 + extra_bits, .has_3bit_prefix = true}),
       StatusIs(absl::StatusCode::kInvalidArgument));
   // TurboSlice prefix too short to hold the scale bits.
-  EXPECT_THAT(internal::EncodeDatapointStructured(
-                  x, absl::MakeSpan(codes), 4 + extra_bits,
-                  absl::MakeSpan(extra), dim, dim / 2,
-                  /*turboslice_dimensionality=*/kScaleBitDims / 2, rotation,
-                  /*has_3bit_prefix=*/true),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      internal::EncodeDatapointStructured(
+          x, absl::MakeSpan(codes), absl::MakeSpan(extra), dim, dim / 2,
+          /*turboslice_dimensionality=*/kScaleBitDims / 2, rotation,
+          {.quantization_bits = 4 + extra_bits, .has_3bit_prefix = true}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(EncodeDatapointTest, RejectsTurboSliceDimensionalityAboveDimensionality) {
@@ -226,10 +232,9 @@ TEST(EncodeDatapointTest, RejectsTurboSliceDimensionalityAboveDimensionality) {
   const std::vector<float> x(dim, 1.0f);
   std::vector<uint8_t> codes(dim / 2);
   EXPECT_THAT(internal::EncodeDatapointStructured(
-                  x, absl::MakeSpan(codes), /*quantization_bits=*/4,
-                  /*output_extra_precision_data=*/{}, dim, dim / 2,
-                  /*turboslice_dimensionality=*/dim + 2, rotation,
-                  /*has_3bit_prefix=*/false),
+                  x, absl::MakeSpan(codes), /*output_extra_precision_data=*/{},
+                  dim, dim / 2, /*turboslice_dimensionality=*/dim + 2, rotation,
+                  {}),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("TurboSlice dimensionality cannot exceed")));
 }
@@ -241,12 +246,90 @@ TEST(EncodeDatapointTest, RejectsBytesPerDatapointNotMatchingDimensionality) {
   // Matching but too-small output span and byte count.
   std::vector<uint8_t> codes(dim / 4);
   EXPECT_THAT(internal::EncodeDatapointStructured(
-                  x, absl::MakeSpan(codes), /*quantization_bits=*/4,
-                  /*output_extra_precision_data=*/{}, dim, codes.size(),
-                  /*turboslice_dimensionality=*/0, rotation,
-                  /*has_3bit_prefix=*/false),
+                  x, absl::MakeSpan(codes), /*output_extra_precision_data=*/{},
+                  dim, codes.size(), /*turboslice_dimensionality=*/0, rotation,
+                  {}),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("bytes per datapoint does not match")));
+}
+
+TEST(EncodeDatapointTest, UniformInnerGridEncodesAllSupportedBitWidths) {
+  const size_t dim = 128;
+  const HadamardAndMatrixRotation rotation(dim, /*seed=*/11);
+  std::mt19937 rng(42);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(dim);
+  float sqr_norm = 0.0f;
+  for (float& v : x) {
+    v = normal(rng);
+    sqr_norm += v * v;
+  }
+  const float norm = std::sqrt(sqr_norm);
+  std::vector<float> x_rot(dim);
+  ASSERT_OK(rotation.FlipRandomSignsNormalizeAndRotate(
+      x, norm, absl::MakeSpan(x_rot)));
+
+  for (const int extra_bits : {1, 2, 3, 4, 6, 8}) {
+    SCOPED_TRACE(absl::StrCat("extra_bits=", extra_bits));
+    const auto& grid = turboquant_codebooks::UniformGridForBits(extra_bits);
+    std::vector<uint8_t> codes_plain(dim / 2);
+    std::vector<uint8_t> codes_prefixed(dim / 2);
+    std::vector<uint8_t> extra_plain(GetExtraPrecisionBytes(dim, extra_bits));
+    std::vector<uint8_t> extra_prefixed(
+        GetExtraPrecisionBytes(dim, extra_bits, /*has_3bit_prefix=*/true));
+
+    ASSERT_OK_AND_ASSIGN(
+        auto res_plain,
+        internal::EncodeDatapointStructured(
+            x, absl::MakeSpan(codes_plain), absl::MakeSpan(extra_plain), dim,
+            dim / 2, /*turboslice_dimensionality=*/0, rotation,
+            {.quantization_bits = 4 + extra_bits, .uniform_inner_grid = true}));
+    ASSERT_OK_AND_ASSIGN(
+        auto res_prefixed,
+        internal::EncodeDatapointStructured(
+            x, absl::MakeSpan(codes_prefixed), absl::MakeSpan(extra_prefixed),
+            dim, dim / 2, /*turboslice_dimensionality=*/0, rotation,
+            {.quantization_bits = 4 + extra_bits,
+             .has_3bit_prefix = true,
+             .uniform_inner_grid = true}));
+
+    const uint8_t extra_mask = static_cast<uint8_t>((1u << extra_bits) - 1);
+    float reconstructed_sqr_norm = 0.0f;
+    double dot = 0.0;
+    double x_rot_sqr_norm = 0.0;
+    for (size_t d = 0; d < dim; ++d) {
+      const uint8_t base_code =
+          (codes_plain[d / 2] >> ((d % 2) * 4)) & 0x0F;
+      const uint8_t expected_base =
+          turboquant_codebooks::FourBitEncoding(x_rot[d]);
+      ASSERT_EQ(base_code, expected_base) << "dim " << d;
+
+      const size_t bit_offset = d * extra_bits;
+      uint16_t two_bytes = 0;
+      std::memcpy(&two_bytes, extra_plain.data() + (bit_offset / 8),
+                  sizeof(two_bytes));
+      const uint8_t sub_idx = (two_bytes >> (bit_offset % 8)) & extra_mask;
+      const uint8_t expected_sub =
+          grid.Quantize(std::abs(x_rot[d]), base_code & 7);
+      EXPECT_EQ(sub_idx, expected_sub) << "dim " << d;
+
+      const float centroid = grid.Centroid(base_code, sub_idx);
+      reconstructed_sqr_norm += centroid * centroid;
+      dot += static_cast<double>(x_rot[d]) * centroid;
+      x_rot_sqr_norm += static_cast<double>(x_rot[d]) * x_rot[d];
+    }
+    const double cosine_sim =
+        dot / std::sqrt(x_rot_sqr_norm * reconstructed_sqr_norm);
+    EXPECT_GT(cosine_sim, 0.995);
+    EXPECT_NEAR(res_plain.norm_scaling_factor_4plusk,
+                norm / std::sqrt(reconstructed_sqr_norm),
+                0.01f * res_plain.norm_scaling_factor_4plusk);
+
+    EXPECT_EQ(res_plain.norm_scaling_factor_4plusk,
+              res_prefixed.norm_scaling_factor_4plusk);
+    EXPECT_TRUE(std::equal(extra_plain.begin(), extra_plain.end(),
+                           extra_prefixed.begin()));
+  }
 }
 
 }  // namespace

@@ -31,8 +31,8 @@
 #include "ginger/internal/parallel_for_with_status.h"
 #include "ginger/turboquant/codec/codec.h"
 #include "ginger/turboquant/datapoint/datapoint.h"
-#include "ginger/turboquant/datapoint/encode_datapoint.h"
 #include "ginger/turboquant/layout/dataset.h"
+#include "ginger/turboquant/layout/no_init_allocator.h"
 #include "ginger/turboquant/layout/norm_storage.h"
 #include "ginger/turboquant/query/query.h"
 #include "ginger/turboquant/scoring/score_4bit_soa.h"
@@ -54,6 +54,25 @@ size_t QuantizedDataBytes(size_t num_datapoints, size_t stride,
          std::max(stride,
                   hwy::RoundUpTo(coded_bytes,
                                  static_cast<size_t>(ABSL_CACHELINE_SIZE)));
+}
+
+// Appends a full cache line of trailing SIMD guard bytes after the last
+// extra-precision row so fixed-width loads (e.g. LoadMaskBits, LoadDup128) stay
+// in bounds regardless of row stride alignment.
+size_t ExtraPrecisionDataBytes(size_t num_datapoints, size_t extra_stride) {
+  if (num_datapoints == 0) return 0;
+  return num_datapoints * extra_stride +
+         static_cast<size_t>(ABSL_CACHELINE_SIZE);
+}
+
+void ResizeExtraPrecisionData(
+    std::vector<uint8_t, NoInitAlignedAllocator<uint8_t>>& buffer,
+    size_t num_datapoints, size_t extra_stride) {
+  buffer.resize(ExtraPrecisionDataBytes(num_datapoints, extra_stride));
+  if (num_datapoints > 0) {
+    std::memset(buffer.data() + num_datapoints * extra_stride, 0,
+                ABSL_CACHELINE_SIZE);
+  }
 }
 
 }  // namespace
@@ -91,12 +110,11 @@ void TurboQuantDatasetSoA::WritePointNorms(size_t index,
 
 TurboQuantDatasetSoA::TurboQuantDatasetSoA(
     const TurboQuantDatasetParams& params, size_t num_datapoints, size_t stride,
-    ScalingStorageMode scaling_storage_mode, bool store_query_byte_sums)
+    ScalingStorageMode scaling_storage_mode)
     : TurboQuantDataset(params),
       stride_(stride),
       norm_layout_(NormLayoutFor(params.metric, params.normalized_datapoints)),
       scaling_storage_mode_(scaling_storage_mode),
-      store_query_byte_sums_(store_query_byte_sums),
       num_datapoints_(num_datapoints),
       quantized_data_(QuantizedDataBytes(num_datapoints, stride_,
                                          params.base_bytes_per_datapoint())),
@@ -104,9 +122,7 @@ TurboQuantDatasetSoA::TurboQuantDatasetSoA(
           scaling_storage_mode_4bit() == ScalingStorageMode::kSeparateArray
               ? num_datapoints
               : 0,
-          norm_layout_)),
-      query_byte_sums_(store_query_byte_sums ? num_datapoints : 0,
-                       kQueryByteSumNotSet) {
+          norm_layout_)) {
   if (IsTurboSliceEnabled()) {
     turboslice_norm_data_ = std::make_unique<NormStorage>(
         scaling_storage_mode_turboslice() == ScalingStorageMode::kSeparateArray
@@ -115,7 +131,8 @@ TurboQuantDatasetSoA::TurboQuantDatasetSoA(
         norm_layout_);
   }
   if (quantization_bits() > 4) {
-    extra_precision_data_.resize(num_datapoints * extra_precision_stride());
+    ResizeExtraPrecisionData(extra_precision_data_, num_datapoints,
+                             extra_precision_stride());
   }
 }
 
@@ -123,26 +140,6 @@ TurboQuantDatasetSoA::~TurboQuantDatasetSoA() = default;
 TurboQuantDatasetSoA::TurboQuantDatasetSoA(TurboQuantDatasetSoA&&) = default;
 TurboQuantDatasetSoA& TurboQuantDatasetSoA::operator=(TurboQuantDatasetSoA&&) =
     default;
-
-void TurboQuantDatasetSoA::EnableQueryByteSums() {
-  if (store_query_byte_sums_) {
-    return;
-  }
-  store_query_byte_sums_ = true;
-  query_byte_sums_.resize(num_datapoints(), kQueryByteSumNotSet);
-  for (size_t i = 0; i < num_datapoints(); ++i) {
-    query_byte_sums_[i] = ComputeQueryByteSum(
-        dimensionality(),
-        absl::MakeConstSpan(quantized_data_)
-            .subspan(i * stride_, num_bytes_per_datapoint()),
-        has_3bit_prefix());
-  }
-}
-
-void TurboQuantDatasetSoA::DropQueryByteSums() {
-  store_query_byte_sums_ = false;
-  std::vector<int32_t>().swap(query_byte_sums_);
-}
 
 TurboQuantBasePointView TurboQuantDatasetSoA::DataPointView(
     size_t index) const {
@@ -170,10 +167,9 @@ TurboQuantBasePointView TurboQuantDatasetSoA::DataPointView(
                ? unquantized_squared_norm(index)
                : 0.0f,
        .norm_scaling_factor_turboslice = norm_scaling_factor_turboslice(index),
-       .query_byte_sum = store_query_byte_sums_ ? query_byte_sums_[index]
-                                                : kQueryByteSumNotSet,
        .has_3bit_prefix = has_3bit_prefix(),
-       .extra_bits_per_dim = extra_bits_per_dim()});
+       .extra_bits_per_dim = extra_bits_per_dim(),
+       .uniform_inner_grid = uniform_inner_grid()});
 }
 
 void TurboQuantDatasetSoA::UnsafeComputeDistances(
@@ -236,34 +232,24 @@ absl::StatusOr<TurboQuantDatasetSoA> TurboQuantDatasetSoA::Create(
                             turboquant, options.quantization_bits,
                             /*always_support_4bit_precision=*/false,
                             options.normalized_datapoints));
+  params.uniform_inner_grid = options.uniform_inner_grid;
   const NormLayout norm_layout =
       NormLayoutFor(params.metric, params.normalized_datapoints);
   if (options.scaling_storage_mode == ScalingStorageMode::kIn3BitPrefix) {
-    if (!CanUse3BitPrefix(norm_layout, params.dimensionality)) {
-      return absl::InvalidArgumentError(
-          "kIn3BitPrefix requires the kScalingOnly norm layout and at least 32 "
-          "dimensions.");
-    }
-    if (params.turboslice_dimensionality > 0 &&
-        params.turboslice_dimensionality < kScaleBitDims) {
-      return absl::InvalidArgumentError(
-          "kIn3BitPrefix with TurboSlice requires at least 32 TurboSlice "
-          "dimensions.");
-    }
+    ABSL_RETURN_IF_ERROR(Validate3BitPrefix(norm_layout, params.dimensionality,
+                                            params.turboslice_dimensionality));
   }
   const size_t stride = RowStrideFor(
       params.base_bytes_per_datapoint(), norm_layout,
       options.pad_to_cache_line_size, options.scaling_storage_mode);
   return TurboQuantDatasetSoA(params, num_datapoints, stride,
-                              options.scaling_storage_mode,
-                              options.store_query_byte_sums);
+                              options.scaling_storage_mode);
 }
 
 TurboQuantDatasetSoA TurboQuantDatasetSoA::UninitializedLike(
     const TurboQuantDatasetSoA& other) {
   return TurboQuantDatasetSoA(other.params(), other.num_datapoints(),
-                              other.stride(), other.scaling_storage_mode(),
-                              other.store_query_byte_sums());
+                              other.stride(), other.scaling_storage_mode());
 }
 
 void TurboQuantDatasetSoA::GrowStorageForAppend() {
@@ -278,10 +264,8 @@ void TurboQuantDatasetSoA::GrowStorageForAppend() {
     turboslice_norm_data_->Resize(num_rows);
   }
   if (quantization_bits() > 4) {
-    extra_precision_data_.resize(num_rows * extra_precision_stride(), 0);
-  }
-  if (store_query_byte_sums_) {
-    query_byte_sums_.resize(num_rows, kQueryByteSumNotSet);
+    extra_precision_data_.resize(
+        ExtraPrecisionDataBytes(num_rows, extra_precision_stride()), 0);
   }
 }
 
@@ -338,9 +322,12 @@ absl::Status TurboQuantDatasetSoA::WritePoint(
       absl::MakeSpan(quantized_data_)
           .subspan(index * stride_, num_bytes_per_datapoint());
   ABSL_ASSIGN_OR_RETURN(
-      auto res, turboquant.EncodeDatapointStructured(
-                    coordinates, quantized_point_span, quantization_bits(),
-                    extra_precision_span, has_3bit_prefix()));
+      auto res,
+      turboquant.EncodeDatapointStructured(
+          coordinates, quantized_point_span, extra_precision_span,
+          EncodeDatapointOptions{.quantization_bits = quantization_bits(),
+                                 .has_3bit_prefix = has_3bit_prefix(),
+                                 .uniform_inner_grid = uniform_inner_grid()}));
   WritePointNorms(index, res.norm_scaling_factor_4bit,
                   res.norm_scaling_factor_turboslice,
                   res.unquantized_squared_norm);
@@ -348,10 +335,6 @@ absl::Status TurboQuantDatasetSoA::WritePoint(
     std::memcpy(
         extra_precision_data_.data() + index * extra_stride + extra_bytes,
         &res.norm_scaling_factor_4plusk, sizeof(float));
-  }
-  if (store_query_byte_sums_) {
-    query_byte_sums_[index] = ComputeQueryByteSum(
-        turboquant.dimensionality(), quantized_point_span, has_3bit_prefix());
   }
   return absl::OkStatus();
 }
@@ -377,6 +360,12 @@ absl::Status TurboQuantDatasetSoA::WritePoint(
         "Datapoint has_3bit_prefix does not match dataset has_3bit_prefix().");
   }
   if (quantization_bits() > 4 &&
+      datapoint.uniform_inner_grid != uniform_inner_grid()) {
+    return absl::InvalidArgumentError(
+        "Datapoint uniform_inner_grid does not match dataset "
+        "uniform_inner_grid().");
+  }
+  if (quantization_bits() > 4 &&
       datapoint.extra_precision_data.size() != extra_precision_bytes()) {
     return absl::InvalidArgumentError(
         "Extra precision data size does not match number of bytes per "
@@ -394,14 +383,6 @@ absl::Status TurboQuantDatasetSoA::WritePoint(
     std::memcpy(dst, datapoint.extra_precision_data.data(), extra_bytes);
     std::memcpy(dst + extra_bytes, &datapoint.norm_scaling_factor_4plusk,
                 sizeof(float));
-  }
-  if (store_query_byte_sums_) {
-    if (datapoint.query_byte_sum == kQueryByteSumNotSet) {
-      query_byte_sums_[index] = ComputeQueryByteSum(
-          dimensionality(), datapoint.quantized_data, has_3bit_prefix());
-    } else {
-      query_byte_sums_[index] = datapoint.query_byte_sum;
-    }
   }
   return absl::OkStatus();
 }

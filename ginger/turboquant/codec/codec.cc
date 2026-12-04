@@ -91,27 +91,34 @@ TurboQuantCodec::TurboQuantCodec(size_t dimensionality, uint32_t seed,
 
 absl::StatusOr<TurboQuantBasePoint> EncodeDatapoint(
     const TurboQuantCodec& turboquant, absl::Span<const float> coordinates,
-    int quantization_bits, bool has_3bit_prefix) {
+    const EncodeDatapointOptions& options) {
   std::vector<uint8_t> output_coordinates(turboquant.num_bytes_per_datapoint());
-  const int extra_bits_per_dim = quantization_bits - 4;
+  const int extra_bits_per_dim = options.quantization_bits - 4;
   std::vector<uint8_t> extra_precision_data;
   if (extra_bits_per_dim > 0) {
     extra_precision_data.resize(GetExtraPrecisionBytes(
-        turboquant.dimensionality(), extra_bits_per_dim, has_3bit_prefix));
+        turboquant.dimensionality(), extra_bits_per_dim,
+        options.has_3bit_prefix));
   }
   ABSL_ASSIGN_OR_RETURN(
       EncodeDatapointResult res,
       turboquant.EncodeDatapointStructured(
-          coordinates, absl::MakeSpan(output_coordinates), quantization_bits,
-          absl::MakeSpan(extra_precision_data), has_3bit_prefix));
-  const int32_t byte_sum = ComputeQueryByteSum(
-      turboquant.dimensionality(), absl::MakeConstSpan(output_coordinates),
-      has_3bit_prefix);
+          coordinates, absl::MakeSpan(output_coordinates),
+          absl::MakeSpan(extra_precision_data), options));
   return TurboQuantBasePoint(
       std::move(output_coordinates), std::move(extra_precision_data),
       res.norm_scaling_factor_4bit, res.norm_scaling_factor_4plusk,
       res.unquantized_squared_norm, res.norm_scaling_factor_turboslice,
-      byte_sum, has_3bit_prefix, extra_bits_per_dim);
+      options.has_3bit_prefix, extra_bits_per_dim, options.uniform_inner_grid);
+}
+
+absl::StatusOr<TurboQuantBasePoint> EncodeDatapoint(
+    const TurboQuantCodec& turboquant, absl::Span<const float> coordinates,
+    int quantization_bits, bool has_3bit_prefix) {
+  return EncodeDatapoint(
+      turboquant, coordinates,
+      EncodeDatapointOptions{.quantization_bits = quantization_bits,
+                             .has_3bit_prefix = has_3bit_prefix});
 }
 
 }  // namespace ginger

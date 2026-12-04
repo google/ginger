@@ -208,7 +208,7 @@ std::vector<std::vector<float>> RunGemmLoop(const GemmTestData& data) {
       decoded_view, data.num_queries, data.num_panels, data.tiles_per_vector,
       data.database_norm_scaling_factors.data(),
       data.is_l2 ? data.database_squared_norms.data() : nullptr,
-      /*lower_triangle=*/false,
+      /*upper_triangle=*/false,
       [&](size_t panel_idx) {
         return data.database_panels.data() + panel_idx * data.panel_bytes;
       },
@@ -461,7 +461,7 @@ HWY_NOINLINE void TestRunQueryLoopVsReference() {
   VerifyVsReference(128, 7, 20, true);
 }
 
-HWY_NOINLINE void TestRunQueryLoopLowerTriangle() {
+HWY_NOINLINE void TestRunQueryLoopUpperTriangle() {
   constexpr size_t kQueriesPerBatch = 2;
   hn::ScalableTag<float> f32;
   const size_t NF = hn::Lanes(f32);
@@ -480,7 +480,7 @@ HWY_NOINLINE void TestRunQueryLoopLowerTriangle() {
       decoded_view, data.num_queries, data.num_panels, data.tiles_per_vector,
       data.database_norm_scaling_factors.data(),
       /*db_sqr_norms=*/nullptr,
-      /*lower_triangle=*/true,
+      /*upper_triangle=*/true,
       [&](size_t panel_idx) {
         return data.database_panels.data() + panel_idx * data.panel_bytes;
       },
@@ -536,7 +536,7 @@ HWY_NOINLINE void TestRunQueryLoopCallbacks() {
       num_queries, /*is_l2=*/false, data.num_panels, data.tiles_per_vector,
       data.database_norm_scaling_factors.data(),
       /*db_sqr_norms=*/nullptr,
-      /*lower_triangle=*/false,
+      /*upper_triangle=*/false,
       [&](size_t panel_idx) {
         return data.database_panels.data() + panel_idx * data.panel_bytes;
       },
@@ -596,7 +596,7 @@ HWY_EXPORT_AND_TEST_P(GemmLoopTest, TestPrepareQueryBatchPartial);
 HWY_EXPORT_AND_TEST_P(GemmLoopTest, TestComputePanelScoresVariations);
 HWY_EXPORT_AND_TEST_P(GemmLoopTest, TestRunPanelLoopVariations);
 HWY_EXPORT_AND_TEST_P(GemmLoopTest, TestRunQueryLoopVsReference);
-HWY_EXPORT_AND_TEST_P(GemmLoopTest, TestRunQueryLoopLowerTriangle);
+HWY_EXPORT_AND_TEST_P(GemmLoopTest, TestRunQueryLoopUpperTriangle);
 HWY_EXPORT_AND_TEST_P(GemmLoopTest, TestRunQueryLoopCallbacks);
 HWY_AFTER_TEST();
 }  // namespace

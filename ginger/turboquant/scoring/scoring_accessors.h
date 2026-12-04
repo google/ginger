@@ -30,6 +30,22 @@
 
 namespace ginger {
 
+namespace scoring_accessors_internal {
+
+template <typename GetIndexFn>
+inline absl::Status ValidateIndexBounds(size_t size, GetIndexFn get_index,
+                                        size_t max_index) {
+  for (size_t i = 0; i < size; ++i) {
+    const auto idx = get_index(i);
+    if (idx < 0 || static_cast<size_t>(idx) >= max_index) {
+      return absl::InvalidArgumentError("Index out of bounds.");
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace scoring_accessors_internal
+
 // WARNING: Please don't add new accessor types to this file without running
 // rigorous performance analysis, as it could lead to code bloat and performance
 // regressions.
@@ -60,13 +76,8 @@ class ScoresAndIndicesSpanOfPairsView {
   }
 
   absl::Status Validate(size_t max_index) const {
-    for (size_t i = 0; i < size_; ++i) {
-      if (raw_data_[i].second < 0 ||
-          static_cast<size_t>(raw_data_[i].second) >= max_index) {
-        return absl::InvalidArgumentError("Index out of bounds.");
-      }
-    }
-    return absl::OkStatus();
+    return scoring_accessors_internal::ValidateIndexBounds(
+        size_, [this](size_t i) { return raw_data_[i].second; }, max_index);
   }
 
  private:
@@ -94,13 +105,8 @@ class ScoresAndIndicesDistanceAndIdView {
   }
 
   absl::Status Validate(size_t max_index) const {
-    for (size_t i = 0; i < size_; ++i) {
-      if (raw_data_[i].id < 0 ||
-          static_cast<size_t>(raw_data_[i].id) >= max_index) {
-        return absl::InvalidArgumentError("Index out of bounds.");
-      }
-    }
-    return absl::OkStatus();
+    return scoring_accessors_internal::ValidateIndexBounds(
+        size_, [this](size_t i) { return raw_data_[i].id; }, max_index);
   }
 
  private:
@@ -126,13 +132,8 @@ class ScoresAndIndicesPairOfSpansViewBase {
   }
 
   absl::Status Validate(size_t max_index) const {
-    for (size_t i = 0; i < size_; ++i) {
-      if (raw_indices_[i] < 0 ||
-          static_cast<size_t>(raw_indices_[i]) >= max_index) {
-        return absl::InvalidArgumentError("Index out of bounds.");
-      }
-    }
-    return absl::OkStatus();
+    return scoring_accessors_internal::ValidateIndexBounds(
+        size_, [this](size_t i) { return raw_indices_[i]; }, max_index);
   }
 
  protected:
@@ -215,26 +216,33 @@ using ScoringAccessor = ::std::variant<
     ScoresAndIndicesPairOfSpansView, ScoresAndU32IndicesPairOfSpansView,
     ScoresAndIndicesContiguousRangeView>;
 
-inline absl::StatusOr<ScoringAccessor> CreateScoringAccessor(
-    absl::Span<const int32_t> idxs, absl::Span<float> scrs, size_t max_index) {
+namespace scoring_accessors_internal {
+
+template <typename View, typename IndexType>
+inline absl::StatusOr<ScoringAccessor> CreatePairOfSpansAccessor(
+    absl::Span<const IndexType> idxs, absl::Span<float> scrs,
+    size_t max_index) {
   if (idxs.size() != scrs.size()) {
     return absl::InvalidArgumentError(
         "`indices` and `scores` must have the same size.");
   }
-  auto view = ScoresAndIndicesPairOfSpansView(idxs, scrs);
+  View view(idxs, scrs);
   ABSL_RETURN_IF_ERROR(view.Validate(max_index));
   return view;
 }
 
+}  // namespace scoring_accessors_internal
+
+inline absl::StatusOr<ScoringAccessor> CreateScoringAccessor(
+    absl::Span<const int32_t> idxs, absl::Span<float> scrs, size_t max_index) {
+  return scoring_accessors_internal::CreatePairOfSpansAccessor<
+      ScoresAndIndicesPairOfSpansView>(idxs, scrs, max_index);
+}
+
 inline absl::StatusOr<ScoringAccessor> CreateScoringAccessor(
     absl::Span<const uint32_t> idxs, absl::Span<float> scrs, size_t max_index) {
-  if (idxs.size() != scrs.size()) {
-    return absl::InvalidArgumentError(
-        "`indices` and `scores` must have the same size.");
-  }
-  auto view = ScoresAndU32IndicesPairOfSpansView(idxs, scrs);
-  ABSL_RETURN_IF_ERROR(view.Validate(max_index));
-  return view;
+  return scoring_accessors_internal::CreatePairOfSpansAccessor<
+      ScoresAndU32IndicesPairOfSpansView>(idxs, scrs, max_index);
 }
 
 inline absl::StatusOr<ScoringAccessor> CreateScoringAccessor(

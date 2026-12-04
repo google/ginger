@@ -112,7 +112,7 @@ std::vector<FixedTopKResult<K>> RunAssignLeadersLoop(
   RunQueryLoop<kQueriesPerBatch>(
       num_queries, is_l2, db.num_panels, db.total_tiles,
       db.norm_scaling_factors.data(), is_l2 ? db.sqr_norms.data() : nullptr,
-      /*lower_triangle=*/false, panel_ptr,
+      /*upper_triangle=*/false, panel_ptr,
       // init_batch_fn
       [&](size_t q_start, size_t num_active, QueryBatch<kQueriesPerBatch>& qb) {
         const DecodedQueryView dq_view = DecodeQueriesAndMetadata(

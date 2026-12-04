@@ -21,6 +21,7 @@
 #include <random>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/types/span.h"
 #include "Eigen/Core"
@@ -98,6 +99,7 @@ void StructuredRandomProjections::Init(Mode mode, uint32_t seed) {
         return naive_runtime <= rotators_runtime;
       }
     }
+    ABSL_UNREACHABLE();
   }();
 
   std::mt19937 gen(seed);

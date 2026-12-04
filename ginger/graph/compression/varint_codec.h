@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <utility>
 
 #include "absl/log/absl_check.h"
@@ -165,6 +166,27 @@ class VarintDecoder {
     cur_offset_ += length;
 
     return value;
+  }
+
+  // Bounds-checked variant of `Next()`. Returns false without advancing if the
+  // buffer is exhausted, the varint is truncated, or the decoded value does not
+  // fit in a non-negative `GingerNodeId`.
+  bool NextChecked(GingerNodeId* value) {
+    if (cur_offset_ >= compressed_data_.size()) return false;
+    const char* begin =
+        reinterpret_cast<const char*>(compressed_data_.data() + cur_offset_);
+    const char* limit = reinterpret_cast<const char*>(
+        compressed_data_.data() + compressed_data_.size());
+    uint32_t decoded = 0;
+    const char* end = VarintEngine::Parse32WithLimit(begin, limit, &decoded);
+    if (end == nullptr ||
+        decoded >
+            static_cast<uint32_t>(std::numeric_limits<GingerNodeId>::max())) {
+      return false;
+    }
+    cur_offset_ += static_cast<size_t>(end - begin);
+    *value = static_cast<GingerNodeId>(decoded);
+    return true;
   }
 
   // Returns the remaining space in the `compressed_data` that has not yet been

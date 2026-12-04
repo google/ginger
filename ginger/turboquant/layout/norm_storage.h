@@ -22,6 +22,7 @@
 
 #include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
+#include "absl/status/status.h"
 #include "ginger/turboquant/types/distance_metric.h"
 #include "hwy/base.h"
 
@@ -107,6 +108,22 @@ constexpr size_t RowStrideFor(size_t coded_bytes, NormLayout layout,
 // 64 dimensions) and needs at least `kScaleBitDims` dimensions.
 constexpr bool CanUse3BitPrefix(NormLayout layout, size_t dimensionality) {
   return layout == NormLayout::kScalingOnly && dimensionality >= kScaleBitDims;
+}
+
+inline absl::Status Validate3BitPrefix(NormLayout layout, size_t dimensionality,
+                                       size_t turboslice_dimensionality) {
+  if (!CanUse3BitPrefix(layout, dimensionality)) {
+    return absl::InvalidArgumentError(
+        "kIn3BitPrefix requires the kScalingOnly norm layout and at least 32 "
+        "dimensions.");
+  }
+  if (turboslice_dimensionality > 0 &&
+      turboslice_dimensionality < kScaleBitDims) {
+    return absl::InvalidArgumentError(
+        "kIn3BitPrefix with TurboSlice requires at least 32 TurboSlice "
+        "dimensions.");
+  }
+  return absl::OkStatus();
 }
 
 // Recommends a `ScalingStorageMode` for a dataset with `dimensionality`,

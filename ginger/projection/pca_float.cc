@@ -14,14 +14,13 @@
 
 #include "ginger/projection/pca_float.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <utility>
 
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "Eigen/Core"
 #include "ginger/projection/config.pb.h"
@@ -33,15 +32,7 @@ absl::StatusOr<std::unique_ptr<FloatPcaProjection>> FloatPcaProjection::Create(
     Eigen::MatrixXf projection_matrix) {
   const int32_t output_dim = projection_matrix.rows();
   const int32_t input_dim = projection_matrix.cols();
-  if (output_dim == 0 || input_dim == 0) {
-    return absl::InvalidArgumentError(
-        "Projection matrix dimensions must be strictly positive.");
-  }
-
-  if (output_dim > input_dim) {
-    return absl::InvalidArgumentError(
-        "Output dimension must be smaller than or equal to input dimension.");
-  }
+  ABSL_RETURN_IF_ERROR(ValidateMatrixDimensions(input_dim, output_dim));
 
   return std::unique_ptr<FloatPcaProjection>(
       new FloatPcaProjection(input_dim, std::move(projection_matrix)));
@@ -55,19 +46,7 @@ FloatPcaProjection::FloatPcaProjection(int32_t input_dim,
 
 absl::Status FloatPcaProjection::Project(absl::Span<const float> query,
                                          absl::Span<float> output) const {
-  if (query.size() != static_cast<size_t>(input_dim())) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Query dimensionality (%d) does not match PCA input "
-                        "dimensionality (%d).",
-                        query.size(), input_dim()));
-  }
-  const int32_t output_dim = projection_matrix_.rows();
-  if (output.size() != output_dim) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Output dimensionality (%d) does not match PCA output "
-                        "dimensionality (%d).",
-                        output.size(), output_dim));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateProjectArgs(query, output));
 
   Eigen::Map<const Eigen::VectorXf> query_vec(query.data(), query.size());
   Eigen::Map<Eigen::VectorXf> result_vec(output.data(), output.size());

@@ -124,6 +124,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "ginger/types.h"
@@ -173,6 +174,13 @@ struct AdaptiveGapDecoder {
   // GingerNodeId. Writes exactly that many IDs; empty output is a no-op.
   static void DecodeGaps(absl::Span<const uint8_t> input,
                          absl::Span<GingerNodeId> output);
+
+  // Validates an encoded gap stream for `count` neighbors and verifies that
+  // every reconstructed neighbor ID is in `[0, max_node_id)`. Returns
+  // `DataLossError` if the stream is malformed or any neighbor ID is out of
+  // range.
+  static absl::Status ValidateGaps(absl::Span<const uint8_t> input,
+                                   size_t count, GingerNodeId max_node_id);
 };
 
 }  // namespace ginger

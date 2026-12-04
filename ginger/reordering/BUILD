@@ -135,6 +135,7 @@ cc_library(
         "@abseil-cpp//absl/log:absl_check",
         "@abseil-cpp//absl/types:span",
         "@kaminpar",
+        "@onetbb//:tbb",
         "@parlaylib//:delayed_sequence",
         "@parlaylib//:parallel",
         "@parlaylib//:primitives",
@@ -166,11 +167,13 @@ cc_test(
         "//ginger:types",
         "//ginger/graph:csr_graph",
         "//ginger/internal:gunit_support",
+        "//ginger/internal:scheduler_reference_stub",
         "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/random",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
+        "@parlaylib//:parallel",
     ],
 )
 

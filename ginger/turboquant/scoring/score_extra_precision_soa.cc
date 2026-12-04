@@ -28,7 +28,6 @@
 #include "absl/base/optimization.h"
 #include "absl/base/prefetch.h"
 #include "absl/log/absl_check.h"
-#include "absl/log/absl_log.h"
 #include "ginger/turboquant/codebooks/centroid_tables.h"
 #include "ginger/turboquant/layout/dataset_soa.h"
 #include "ginger/turboquant/layout/norm_storage.h"
@@ -53,35 +52,10 @@ namespace ginger {
 namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
-using ::ginger::turboquant_internal::PositiveCentroidTable;
-using ::ginger::turboquant_internal::SignedCentroidTable;
+using turboquant_internal::DecodeSingleDim;
+using turboquant_internal::LloydCodebook;
 using turboquant_internal::LoadPackedBits;
-using turboquant_internal::LookupCentroid;
-
-// Evaluates the scalar score contribution for a single dimension `d`.
-template <int kBitsPerDim>
-HWY_INLINE float ScoreSingleDim(const uint8_t* HWY_RESTRICT dp_quant,
-                                const uint8_t* HWY_RESTRICT dp_extra, size_t d,
-                                float query_val,
-                                const SignedCentroidTable<kBitsPerDim>& table) {
-  // Extract 4-bit base code: even dimensions use low nibble (shift 0),
-  // odd dimensions use high nibble (shift 4).
-  const int nibble_shift = (d % 2) * 4;
-  const uint8_t base_code = (dp_quant[d / 2] >> nibble_shift) & 0x0F;
-
-  // Extract extra precision sub-index from contiguous bitstream.
-  const size_t bit_offset = d * kBitsPerDim;
-  constexpr uint8_t kExtraMask = (1u << kBitsPerDim) - 1;
-
-  // Unconditional 2-byte read is safe because
-  // TurboQuantCodec::GetExtraPrecisionBytes allocates +1 padding byte whenever
-  // extra_bits_per_dim > 0, avoiding branches.
-  uint16_t two_bytes;
-  memcpy(&two_bytes, dp_extra + (bit_offset / 8), sizeof(two_bytes));
-  const uint8_t extra_val = (two_bytes >> (bit_offset % 8)) & kExtraMask;
-
-  return query_val * table.Get(base_code, extra_val);
-}
+using turboquant_internal::UniformGridCodebook;
 
 // SIMD version of `RestorePrefixCodes`. Writing `out` with a single store
 // lets the subsequent code loads forward from it.
@@ -102,13 +76,50 @@ HWY_INLINE void RestorePrefixCodesSimd(const uint8_t* HWY_RESTRICT row,
   }
 }
 
+// Per-dimension compute cost relative to 10/12-bit piecewise-cubic scoring
+// (1.0x), scaled by 10 for integer arithmetic:
+// - uniform grid (any k): 2 register lookups + 1 FMA -> 0.6x
+// - 5/6-bit (k <= 2): 1-2 register lookups -> 0.6x
+// - 7-bit   (k == 3): 4-register lookup tree -> 1.4x
+// - 8-bit   (k == 4): 8-register lookup tree -> 2.7x
+// - 10/12-bit (k >= 6): piecewise-cubic evaluation -> 1.0x
+// NOMUTANTS -- only affects prefetch distance.
+template <int kBitsPerDim>
+constexpr size_t RelativeComputeCost(LloydCodebook<kBitsPerDim>) {
+  if constexpr (kBitsPerDim <= 2) return 6;
+  if constexpr (kBitsPerDim == 3) return 14;
+  if constexpr (kBitsPerDim == 4) return 27;
+  return 10;
+}
+
+// NOMUTANTS -- only affects prefetch distance.
+template <int kBitsPerDim>
+constexpr size_t RelativeComputeCost(UniformGridCodebook<kBitsPerDim>) {
+  return 6;
+}
+
+// Number of candidates scored simultaneously per loop iteration.
+// NOMUTANTS -- the unroll factor only affects speed.
+template <int kBitsPerDim>
+constexpr size_t UnrollFactor(LloydCodebook<kBitsPerDim>) {
+  if constexpr (kBitsPerDim == 4) return 8;
+  if constexpr (kBitsPerDim == 1 || kBitsPerDim == 3) return 1;
+  return 4;
+}
+
+// NOMUTANTS -- the unroll factor only affects speed.
+template <int kBitsPerDim>
+constexpr size_t UnrollFactor(UniformGridCodebook<kBitsPerDim>) {
+  return kBitsPerDim <= 3 ? 2 : 4;
+}
+
 // Computes how many candidates ahead to prefetch so that prefetches lead
 // scoring by a roughly constant amount of compute work (~300-400 ns, or ~2400
 // equivalent 12-bit dimensions) regardless of dimensionality or bit-width. This
 // hides DRAM latency on low dimensions while bounding the in-flight prefetched
 // data on high dimensions so it fits in L1D cache.
-template <int kBitsPerDim>
 HWY_INLINE size_t ComputePrefetchDistance(size_t dimensionality,
+                                          size_t relative_cost,
                                           size_t unroll_factor) {
   // Target compute lead (~300-400 ns, enough to hide DRAM latency under load),
   // expressed as equivalent 12-bit dimensions of scoring work.
@@ -118,20 +129,10 @@ HWY_INLINE size_t ComputePrefetchDistance(size_t dimensionality,
   // Upper cap on prefetched candidates so small dimensions do not overflow
   // prefetch queues.
   constexpr size_t kMaxPrefetchDistance = 16;
-  // Per-dimension compute cost relative to 10/12-bit piecewise-cubic scoring
-  // (1.0x), scaled by `kCostScale = 10` for integer arithmetic:
-  // - 5/6-bit (k <= 2): 1-2 register lookups -> 0.6x
-  // - 7-bit   (k == 3): 4-register lookup tree -> 1.4x
-  // - 8-bit   (k == 4): 8-register lookup tree -> 2.7x
-  // - 10/12-bit (k >= 6): piecewise-cubic evaluation -> 1.0x
   constexpr size_t kCostScale = 10;
-  constexpr size_t kRelativeCost = kBitsPerDim <= 2   ? 6
-                                   : kBitsPerDim == 3 ? 14
-                                   : kBitsPerDim == 4 ? 27
-                                                      : 10;
 
   const size_t work_per_candidate =
-      kPerCandidateOverheadDims * kCostScale + dimensionality * kRelativeCost;
+      kPerCandidateOverheadDims * kCostScale + dimensionality * relative_cost;
   const size_t raw_distance =
       hwy::DivCeil(kTargetLeadDims * kCostScale, work_per_candidate);
   return std::clamp<size_t>(hwy::RoundUpTo(raw_distance, unroll_factor),
@@ -156,23 +157,18 @@ HWY_INLINE size_t ComputePrefetchDistance(size_t dimensionality,
 // Scoring pipeline (per `N`-wide SIMD iteration):
 // 1. Extract `N` base 4-bit codes from packed nibbles.
 // 2. Extract `N` extra sub-indices from the packed bit stream.
-// 3. Combine bucket + sub-index to look up float centroids.
-// 4. Apply sign via XOR (for 1/2-bit paths; all k >= 3 paths use the signed
-//    centroids table with the sign baked in).
-// 5. Multiply by float query coordinates and accumulate.
-//
-// Precondition: `kBitsPerDim` must be in {1, 2, 3, 4, 6, 8}.
+// 3. Reconstruct `N` signed float centroids via `Codebook::LookupSimd`.
+// 4. Multiply by float query coordinates and accumulate.
 //
 // With a 3-bit prefix, the full 4-bit codes of the first `kScaleBitDims`
 // dimensions are restored per datapoint from the row and the
 // `kPrefixLowBitBytes` stored after the packed extra bits.
-template <TurboQuantDistanceMetric Metric, int kBitsPerDim,
+template <TurboQuantDistanceMetric Metric, class Codebook,
           typename ScoresAndIndicesAccessor>
 HWY_NOINLINE void ExtraPrecisionScoringImpl(
     const TurboQuantDatasetSoA& base_points, const TurboQuantQuery& query,
     ScoresAndIndicesAccessor scores_and_indices) {
-  static_assert(kBitsPerDim >= 1 &&
-                (kBitsPerDim <= 4 || kBitsPerDim == 6 || kBitsPerDim == 8));
+  constexpr int kBitsPerDim = Codebook::kBitsPerDim;
   ABSL_DCHECK_GT(scores_and_indices.size(), 0);
   ABSL_DCHECK_GT(base_points.num_datapoints(), 0);
   constexpr int kCap = 16;
@@ -185,10 +181,6 @@ HWY_NOINLINE void ExtraPrecisionScoringImpl(
   const size_t N = hn::Lanes(df);
   // Code loads for d < kScaleBitDims must stay within the restored prefix.
   static_assert(kScaleBitDims % kCap == 0);
-
-  static constexpr SignedCentroidTable<kBitsPerDim> signed_centroids{};
-  static constexpr PositiveCentroidTable<(kBitsPerDim <= 2 ? kBitsPerDim : 1)>
-      pos_centroids{};
 
   // Data pointers and layout
   const uint8_t* quantized_data = base_points.quantized_data();
@@ -224,10 +216,9 @@ HWY_NOINLINE void ExtraPrecisionScoringImpl(
   const size_t quant_bytes = base_points.num_bytes_per_datapoint();
   const size_t simd_end = hwy::RoundDownTo(dimensionality, N);
 
-  constexpr size_t kUnrollFactor =
-      (kBitsPerDim <= 3) ? 1 : (kBitsPerDim == 4 ? 8 : 4);
-  const size_t prefetch_distance =
-      ComputePrefetchDistance<kBitsPerDim>(dimensionality, kUnrollFactor);
+  constexpr size_t kUnrollFactor = UnrollFactor(Codebook{});
+  const size_t prefetch_distance = ComputePrefetchDistance(
+      dimensionality, RelativeComputeCost(Codebook{}), kUnrollFactor);
 
   // Dimension stride for prefetching the next cache line of 4-bit base codes
   // (`next_quant`), since each byte packs 2 dimensions.
@@ -327,9 +318,7 @@ HWY_NOINLINE void ExtraPrecisionScoringImpl(
         const auto codes = LoadPackedBits<4>(du, codes_src[k.value], d);
         const auto extra =
             LoadPackedBits<kBitsPerDim>(du, dp_extra[k.value], d);
-        const auto c = LookupCentroid<kBitsPerDim>(df, du, di, codes, extra,
-                                                   pos_centroids.table,
-                                                   signed_centroids.table);
+        const auto c = Codebook::LookupSimd(df, du, di, codes, extra);
         get_acc(k) = hn::MulAdd(q, c, get_acc(k));
       });
     }
@@ -346,8 +335,9 @@ HWY_NOINLINE void ExtraPrecisionScoringImpl(
     for (size_t d = simd_end; d < dimensionality; ++d) {
       const float q_val = query_data[d];
       for (size_t k = 0; k < kUnrollFactor; ++k) {
-        sum[k] += ScoreSingleDim(dp_quant[k], dp_extra[k], d, q_val,
-                                 signed_centroids);
+        const auto [base_code, extra_val] =
+            DecodeSingleDim<kBitsPerDim>(dp_quant[k], dp_extra[k], d);
+        sum[k] += q_val * Codebook::LookupScalar(base_code, extra_val);
       }
     }
 
@@ -380,9 +370,7 @@ HWY_NOINLINE void ExtraPrecisionScoringImpl(
       if (d == kScaleBitDims) codes_src = dp_quant;
       const auto codes = LoadPackedBits<4>(du, codes_src, d);
       const auto extra = LoadPackedBits<kBitsPerDim>(du, dp_extra, d);
-      const auto c = LookupCentroid<kBitsPerDim>(df, du, di, codes, extra,
-                                                 pos_centroids.table,
-                                                 signed_centroids.table);
+      const auto c = Codebook::LookupSimd(df, du, di, codes, extra);
       const auto q = hn::LoadU(df, query_data + d);
       sum_vec = hn::MulAdd(q, c, sum_vec);
     }
@@ -391,8 +379,9 @@ HWY_NOINLINE void ExtraPrecisionScoringImpl(
 
     // Scalar tail for remaining dimensions (`dimensionality` % `N` != 0).
     for (size_t d = simd_end; d < dimensionality; ++d) {
-      sum += ScoreSingleDim(dp_quant, dp_extra, d, query_data[d],
-                            signed_centroids);
+      const auto [base_code, extra_val] =
+          DecodeSingleDim<kBitsPerDim>(dp_quant, dp_extra, d);
+      sum += query_data[d] * Codebook::LookupScalar(base_code, extra_val);
     }
 
     scores_and_indices.SetScore(i, rescale_score(dp_idx, dp_extra, sum));
@@ -400,6 +389,20 @@ HWY_NOINLINE void ExtraPrecisionScoringImpl(
 }
 
 // Dispatches to the correct `extra_bits_per_dim` specialization.
+template <TurboQuantDistanceMetric Metric, template <int> class Codebook,
+          typename ScoresAndIndicesAccessor>
+void DispatchByExtraBits(const TurboQuantDatasetSoA& base_points,
+                         const TurboQuantQuery& query,
+                         ScoresAndIndicesAccessor scores_and_indices) {
+  ::ginger::turboquant_internal::DispatchExtraBits(
+      base_points.extra_bits_per_dim(), [&](auto k) {
+        ExtraPrecisionScoringImpl<Metric, Codebook<k.value>>(
+            base_points, query, scores_and_indices);
+      });
+}
+
+// Validates inputs and dispatches extra-precision scoring on the inner
+// codebook (uniform grid or non-uniform).
 template <TurboQuantDistanceMetric Metric, typename ScoresAndIndicesAccessor>
 void ExtraPrecisionScoringDispatch(
     const TurboQuantDatasetSoA& base_points, const TurboQuantQuery& query,
@@ -414,35 +417,12 @@ void ExtraPrecisionScoringDispatch(
          "CreateForExtraPrecision, "
          "CreateFromQuantizedDataPointWithExtraPrecision, or "
          "ResetFromQuantizedDataPointWithExtraPrecision.";
-  switch (base_points.extra_bits_per_dim()) {
-    case 1:
-      ExtraPrecisionScoringImpl<Metric, 1>(base_points, query,
-                                           scores_and_indices);
-      break;
-    case 2:
-      ExtraPrecisionScoringImpl<Metric, 2>(base_points, query,
-                                           scores_and_indices);
-      break;
-    case 3:
-      ExtraPrecisionScoringImpl<Metric, 3>(base_points, query,
-                                           scores_and_indices);
-      break;
-    case 4:
-      ExtraPrecisionScoringImpl<Metric, 4>(base_points, query,
-                                           scores_and_indices);
-      break;
-    case 6:
-      ExtraPrecisionScoringImpl<Metric, 6>(base_points, query,
-                                           scores_and_indices);
-      break;
-    case 8:
-      ExtraPrecisionScoringImpl<Metric, 8>(base_points, query,
-                                           scores_and_indices);
-      break;
-    default:
-      ABSL_LOG(FATAL) << "Unsupported extra_bits_per_dim: "
-                      << base_points.extra_bits_per_dim()
-                      << ". Supported values are 1, 2, 3, 4, 6, 8.";
+  if (base_points.uniform_inner_grid()) {
+    DispatchByExtraBits<Metric, UniformGridCodebook>(base_points, query,
+                                                     scores_and_indices);
+  } else {
+    DispatchByExtraBits<Metric, LloydCodebook>(base_points, query,
+                                               scores_and_indices);
   }
 }
 

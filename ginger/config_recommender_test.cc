@@ -27,6 +27,7 @@
 #include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
 #include "ginger/dataset.h"
+#include "ginger/pipnn/config.pb.h"
 #include "ginger/searcher.h"
 #include "ginger/searcher.pb.h"
 #include "ginger/searcher_builder.h"
@@ -93,6 +94,7 @@ TEST_P(RecommendGingerConfigTest, BuildsAndSearches) {
   ASSERT_OK_AND_ASSIGN(const GingerSearcherConfig config,
                        RecommendGingerConfig(dimensionality, metric,
                                              /*robust_prune_alpha=*/1.2f));
+  EXPECT_TRUE(config.pipnn_config().has_robust_prune_on_the_fly());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<GingerSearcher> searcher,
       GingerSearcherBuilder(config).AddDataset(dataset).Build());

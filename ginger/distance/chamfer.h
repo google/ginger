@@ -94,6 +94,16 @@ class ChamferDataset {
   void ChamferDistance(absl::Span<const float> query,
                        absl::Span<DistanceAndId> neighbors) const;
 
+  // Computes query-to-document (`q2d_out`) and/or document-to-query (`d2q_out`)
+  // Chamfer distances from `query` to each document in `doc_ids`. Each output
+  // span must be either empty (skip that direction) or have size
+  // `doc_ids.size()`. The document-to-query distance swaps the roles of Q and D
+  // above.
+  void ChamferDistance(absl::Span<const float> query,
+                       absl::Span<const GingerNodeId> doc_ids,
+                       absl::Span<float> q2d_out,
+                       absl::Span<float> d2q_out) const;
+
  private:
   void PrepareTransposedBlocks();
 

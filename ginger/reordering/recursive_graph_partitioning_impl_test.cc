@@ -14,6 +14,12 @@
 
 #include "ginger/reordering/recursive_graph_partitioning_impl.h"
 
+#if defined(__linux__)
+#include <dirent.h>
+
+#include <cctype>
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +35,8 @@
 #include "ginger/graph/csr_graph.h"
 #include "ginger/reordering/config.pb.h"
 #include "ginger/types.h"
+#include "ginger/internal/scheduler_reference_stub.h"
+#include "parlay/parallel.h"
 
 namespace ginger::internal {
 namespace {
@@ -46,6 +54,23 @@ using ::testing::SizeIs;
 using ::testing::TestWithParam;
 using ::testing::UnorderedElementsAre;
 using ::testing::UnorderedElementsAreArray;
+
+#if defined(__linux__)
+size_t CountProcessThreads() {
+  DIR* dir = opendir("/proc/self/task");
+  if (dir == nullptr) {
+    return 0;
+  }
+  size_t count = 0;
+  while (const dirent* entry = readdir(dir)) {
+    if (std::isdigit(static_cast<unsigned char>(entry->d_name[0]))) {
+      ++count;
+    }
+  }
+  closedir(dir);
+  return count;
+}
+#endif
 
 ginger::CSRGraph CreateCSRGraph(
     const std::vector<std::vector<GingerNodeId>>& adjacency_list) {
@@ -238,10 +263,19 @@ TEST(PartitionTest, MultiplePartitions) {
   absl::c_copy(targets, graph.Targets().begin());
   absl::c_copy(mapping, graph.Mapping().begin());
 
+#if defined(__linux__)
+  const size_t threads_before = CountProcessThreads();
+  ASSERT_GT(threads_before, 0u);
+#endif
+
   std::vector<rgp::PartitionId> partition =
       Partition(config, graph, /*num_subgraphs=*/2, /*parallelism=*/1);
   EXPECT_THAT(partition, SizeIs(3));
   EXPECT_THAT(partition, Each(AllOf(Ge(0), Lt(2))));
+
+#if defined(__linux__)
+  EXPECT_LE(CountProcessThreads(), threads_before);
+#endif
 }
 
 struct ExtractSubgraphsTestCase {
@@ -425,7 +459,45 @@ INSTANTIATE_TEST_SUITE_P(ExtractSubgraphsTestSuite, ExtractSubgraphsTest,
                                                       : "Sequential";
                          });
 
+TEST(ComputeReorderingTest, BoundsWorkerThreadsToParlayScheduler) {
+  constexpr size_t kNumNodes = 64;
+  std::vector<std::vector<GingerNodeId>> adjacency_list(kNumNodes);
+  for (size_t u = 0; u < kNumNodes; ++u) {
+    adjacency_list[u] = {
+        static_cast<GingerNodeId>((u + 1) % kNumNodes),
+        static_cast<GingerNodeId>((u + 3) % kNumNodes),
+    };
+  }
+
+  RecursiveGraphPartitioningReorderingConfig config;
+  config.set_base_case_threshold(4);
+  config.set_top_level_branching_factor(2);
+  config.set_branching_factor(2);
+
+  ginger::CSRGraph graph = CreateCSRGraph(adjacency_list);
+  ginger::internal::ParallelSchedulerReference scheduler(2);
+#if defined(__linux__)
+  const size_t num_parlay_workers = std::max<size_t>(1, parlay::num_workers());
+  const size_t threads_before = CountProcessThreads();
+  ASSERT_GT(threads_before, 0u);
+#endif
+
+  std::vector<GingerNodeId> reordering = ComputeReordering(graph, config);
+
+#if defined(__linux__)
+  // Account for Parlay's asynchronously started fiber threads alongside at most
+  // `num_parlay_workers - 1` TBB workers.
+  const size_t max_new_threads = 2 * num_parlay_workers;
+  EXPECT_LE(CountProcessThreads(), threads_before + max_new_threads);
+#endif
+
+  std::vector<GingerNodeId> expected_ids(kNumNodes);
+  std::iota(expected_ids.begin(), expected_ids.end(), 0);
+  EXPECT_THAT(reordering, UnorderedElementsAreArray(expected_ids));
+}
+
 TEST(ComputeReorderingTest, DisconnectedGraph) {
+  ginger::internal::ParallelSchedulerReference scheduler(2);
   constexpr rgp::NodeId kNumNodesPerClique = 10;
   std::vector<std::vector<GingerNodeId>> adjacency_list(2 * kNumNodesPerClique);
 

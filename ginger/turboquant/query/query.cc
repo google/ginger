@@ -44,9 +44,7 @@ void TurboQuantQuery::SetMetadata(TurboQuantDistanceMetric metric,
   metric_ = metric;
   norm_scaling_factor_ = norm_scaling_factor;
   unquantized_squared_norm_ = unquantized_squared_norm;
-  query_byte_sum_ = (query_byte_sum == kQueryByteSumNotSet)
-                        ? ComputeQueryByteSum(query_)
-                        : query_byte_sum;
+  query_byte_sum_ = query_byte_sum;
 }
 
 absl::StatusOr<TurboQuantQuery> TurboQuantQuery::Create(
@@ -63,7 +61,8 @@ absl::StatusOr<TurboQuantQuery> TurboQuantQuery::Create(
                         turboquant.EncodeQuery(query, absl::MakeSpan(q.query_),
                                                float_query_span));
   q.SetMetadata(turboquant.metric(), encode_query_result.norm_scaling_factor,
-                encode_query_result.unquantized_squared_norm);
+                encode_query_result.unquantized_squared_norm,
+                encode_query_result.query_byte_sum);
   q.norm_scaling_factor_turboslice_ =
       encode_query_result.norm_scaling_factor_turboslice;
   return q;
@@ -92,7 +91,8 @@ absl::StatusOr<TurboQuantQuery> TurboQuantQuery::CreateTurboSliceQuery(
       turboquant.EncodeTurboSliceQuery(query, absl::MakeSpan(q.query_)));
   q.SetMetadata(turboquant.metric(),
                 encode_query_result.norm_scaling_factor_turboslice,
-                encode_query_result.unquantized_squared_norm);
+                encode_query_result.unquantized_squared_norm,
+                encode_query_result.query_byte_sum);
   return q;
 }
 
@@ -123,7 +123,8 @@ absl::StatusOr<TurboQuantQuery> TurboQuantQuery::CreateTurboSliceQuery(
               query.query_data() + query.num_bytes_per_query() / 2,
               num_odd_dims);
   q.SetMetadata(query.metric(), query.norm_scaling_factor_turboslice(),
-                query.unquantized_squared_norm());
+                query.unquantized_squared_norm(),
+                ComputeQueryByteSum(q.query_));
   return q;
 }
 
@@ -153,11 +154,12 @@ absl::Status TurboQuantQuery::Reset4BitFromQuantizedDataPoint(
   // The query may be reused with a different codec.
   dimensionality_ = turboquant.dimensionality();
   query_.resize(turboquant.num_bytes_per_query());
-  ABSL_RETURN_IF_ERROR(turboquant.EncodeQuantizedDataPointAsQuery(
-      datapoint.quantized_data, absl::MakeSpan(query_),
-      datapoint.has_3bit_prefix));
+  ABSL_ASSIGN_OR_RETURN(const int32_t query_byte_sum,
+                        turboquant.EncodeQuantizedDataPointAsQuery(
+                            datapoint.quantized_data, absl::MakeSpan(query_),
+                            datapoint.has_3bit_prefix));
   SetMetadata(turboquant.metric(), datapoint.norm_scaling_factor_4bit,
-              datapoint.unquantized_squared_norm, datapoint.query_byte_sum);
+              datapoint.unquantized_squared_norm, query_byte_sum);
   norm_scaling_factor_turboslice_ = datapoint.norm_scaling_factor_turboslice;
   return absl::OkStatus();
 }

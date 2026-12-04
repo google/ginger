@@ -45,6 +45,7 @@ cc_library(
     hdrs = ["simd_helpers-inl.h"],
     deps = [
         "//ginger/turboquant/codebooks",
+        "//ginger/turboquant/codebooks:centroid_tables",
         "@abseil-cpp//absl/log:absl_check",
         "@highway//:hwy",
     ],
@@ -84,7 +85,6 @@ cc_library(
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:prefetch",
         "@abseil-cpp//absl/log:absl_check",
-        "@abseil-cpp//absl/log:absl_log",
         "@highway//:hwy",
     ],
 )
@@ -101,7 +101,6 @@ cc_library(
         "//ginger/turboquant/layout:norm_storage",
         "//ginger/turboquant/query",
         "//ginger/turboquant/types:distance_metric",
-        "@abseil-cpp//absl/log:absl_log",
         "@abseil-cpp//absl/types:span",
     ],
 )
@@ -116,6 +115,7 @@ cc_test(
         "//ginger/turboquant/codebooks",
         "//ginger/turboquant/codec",
         "//ginger/turboquant/datapoint",
+        "//ginger/turboquant/datapoint:encode_datapoint",
         "//ginger/turboquant/layout:dataset_soa",  # buildcleaner: keep
         "//ginger/turboquant/layout:dataset_soa_hdr",
         "//ginger/turboquant/layout:norm_storage",
@@ -129,5 +129,19 @@ cc_test(
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
         "@highway//:abort_header_only",
+    ],
+)
+
+cc_test(
+    name = "simd_helpers_test",
+    srcs = ["simd_helpers_test.cc"],
+    deps = [
+        ":simd_helpers",
+        "//ginger/internal:gunit_support",
+        "//ginger/turboquant/codebooks",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@googletest//:gtest_main",
+        "@highway//:hwy",
+        "@highway//:hwy_test_util",
     ],
 )

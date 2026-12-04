@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <random>
@@ -35,6 +36,7 @@
 #include "ginger/testing/parse_text_proto.h"
 #include "ginger/turboquant/codec/codec.h"
 #include "ginger/turboquant/layout/dataset_soa.h"
+#include "ginger/turboquant/layout/norm_storage.h"
 #include "ginger/turboquant/types/distance_metric.h"
 #include "ginger/types.h"
 #include "ginger/internal/scheduler_test_stub.h"
@@ -71,7 +73,6 @@ QuantizedData MakeQuantizedData(size_t dim, size_t num_points) {
       TurboQuantDatasetOptions{
           .pad_to_cache_line_size = false,
           .quantization_bits = 4,
-          .store_query_byte_sums = false,
           .normalized_datapoints = false,
           .scaling_storage_mode = ScalingStorageMode::kSeparateArray});
   ABSL_CHECK_OK(points_or);
@@ -173,21 +174,20 @@ TEST_F(PipnnImplTest, SingleLeafWhenDatasetFitsInMaxLeafSize) {
   cfg.set_print_stats(true);
 
   std::vector<std::vector<GingerNodeId>> leaves;
-  ASSERT_THAT(PartitionPointsIntoLeaves(
-                  qd.points, qd.quantizer, cfg, /*pass=*/0,
-                  [&](absl::Span<const GingerNodeId> leaf) {
-                    leaves.emplace_back(leaf.begin(), leaf.end());
-                  },
-                  /*on_chunk_done=*/[]() {},
-                  /*is_cancelled=*/[]() { return false; }),
-              IsOk());
+  ASSERT_THAT(
+      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0,
+                                [&](absl::Span<const GingerNodeId> leaf) {
+                                  leaves.emplace_back(leaf.begin(), leaf.end());
+                                },
+                                {}),
+      IsOk());
 
   ASSERT_EQ(leaves.size(), 1);
   EXPECT_EQ(leaves[0].size(), num_points);
 
   ASSERT_OK_AND_ASSIGN(
       parlay::sequence<parlay::sequence<GingerNodeId>> collected_leaves,
-      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0));
+      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0, {}));
   ASSERT_EQ(collected_leaves.size(), 1);
   EXPECT_EQ(collected_leaves[0].size(), num_points);
 }
@@ -201,7 +201,7 @@ TEST_F(PipnnImplTest, ClampsTopLevelLeadersToClusterSize) {
 
   ASSERT_OK_AND_ASSIGN(
       parlay::sequence<parlay::sequence<GingerNodeId>> leaves,
-      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0));
+      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0, {}));
   std::vector<bool> covered(num_points, false);
   for (const auto& leaf : leaves) {
     EXPECT_LE(leaf.size(), static_cast<size_t>(cfg.max_leaf_size()));
@@ -238,13 +238,12 @@ TEST_F(PipnnImplTest, PartitionsIntoBoundedLeavesAndCoversAllPoints) {
                       ++leaf_counts[id];
                     }
                   },
-                  /*on_chunk_done=*/[]() {},
-                  /*is_cancelled=*/[]() { return false; }),
+                  {}),
               IsOk());
 
   ASSERT_OK_AND_ASSIGN(
       parlay::sequence<parlay::sequence<GingerNodeId>> collected_leaves,
-      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0));
+      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0, {}));
 
   EXPECT_GT(callback_leaves.size(), 1);
   EXPECT_EQ(collected_leaves.size(), callback_leaves.size());
@@ -273,7 +272,7 @@ TEST_F(PipnnImplTest, LargeFanoutCoversAllPoints) {
 
   ASSERT_OK_AND_ASSIGN(
       parlay::sequence<parlay::sequence<GingerNodeId>> leaves,
-      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0));
+      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0, {}));
 
   std::vector<int> leaf_counts(num_points, 0);
   for (const auto& leaf : leaves) {
@@ -286,6 +285,24 @@ TEST_F(PipnnImplTest, LargeFanoutCoversAllPoints) {
     EXPECT_GE(leaf_counts[u], 1);
     EXPECT_LE(leaf_counts[u], kFanout);
   }
+}
+
+TEST_F(PipnnImplTest, FewerLeadersThanFanoutCoversAllPoints) {
+  const size_t num_points = 120;
+  QuantizedData qd = MakeQuantizedData(/*dim=*/32, num_points);
+  PipnnConfig cfg = MakeValidPartitionConfig();
+  cfg.mutable_leader_selection()->set_top_level_leaders(2);
+  cfg.mutable_leader_selection()->clear_fanout_sequence();
+  cfg.mutable_leader_selection()->add_fanout_sequence(3);
+
+  ASSERT_OK_AND_ASSIGN(
+      parlay::sequence<parlay::sequence<GingerNodeId>> leaves,
+      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0, {}));
+  std::vector<bool> covered(num_points, false);
+  for (const auto& leaf : leaves) {
+    for (const GingerNodeId id : leaf) covered[id] = true;
+  }
+  EXPECT_THAT(covered, ::testing::Each(true));
 }
 
 TEST_F(PipnnImplTest, SplitsStuckClusterRandomly) {
@@ -302,7 +319,6 @@ TEST_F(PipnnImplTest, SplitsStuckClusterRandomly) {
           TurboQuantDatasetOptions{
               .pad_to_cache_line_size = false,
               .quantization_bits = 4,
-              .store_query_byte_sums = false,
               .normalized_datapoints = false,
               .scaling_storage_mode = ScalingStorageMode::kSeparateArray}));
 
@@ -322,13 +338,13 @@ TEST_F(PipnnImplTest, SplitsStuckClusterRandomly) {
                   [&](absl::Span<const GingerNodeId> leaf) {
                     EXPECT_LE(leaf.size(),
                               static_cast<size_t>(cfg.max_leaf_size()));
+                    EXPECT_TRUE(std::is_sorted(leaf.begin(), leaf.end()));
                     absl::MutexLock lock(mu);
                     for (GingerNodeId id : leaf) {
                       ++leaf_counts[id];
                     }
                   },
-                  /*on_chunk_done=*/[]() {},
-                  /*is_cancelled=*/[]() { return false; }),
+                  {}),
               IsOk());
   for (size_t u = 0; u < num_points; ++u) {
     EXPECT_EQ(leaf_counts[u], 1);
@@ -336,7 +352,7 @@ TEST_F(PipnnImplTest, SplitsStuckClusterRandomly) {
 
   ASSERT_OK_AND_ASSIGN(
       parlay::sequence<parlay::sequence<GingerNodeId>> collected_leaves,
-      PartitionPointsIntoLeaves(points, tq, cfg, /*pass=*/0));
+      PartitionPointsIntoLeaves(points, tq, cfg, /*pass=*/0, {}));
   std::vector<int> collected_counts(num_points, 0);
   for (const auto& leaf : collected_leaves) {
     EXPECT_LE(leaf.size(), static_cast<size_t>(cfg.max_leaf_size()));
@@ -355,7 +371,7 @@ TEST_F(PipnnImplTest, DeterministicWithinPassAndVariesAcrossPasses) {
 
   auto collect_leaves = [&](int pass) {
     auto collected =
-        PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, pass);
+        PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, pass, {});
     ABSL_CHECK_OK(collected);
     std::vector<std::vector<GingerNodeId>> leaves;
     leaves.reserve(collected->size());
@@ -378,11 +394,10 @@ TEST_F(PipnnImplTest, RespectsCancellation) {
   QuantizedData qd = MakeQuantizedData(/*dim=*/32, /*num_points=*/120);
   PipnnConfig cfg = MakeValidPartitionConfig();
   auto noop_leaf = [](absl::Span<const GingerNodeId>) {};
-  auto noop_chunk = []() {};
 
-  EXPECT_THAT(PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg,
-                                        /*pass=*/0, noop_leaf, noop_chunk,
-                                        /*is_cancelled=*/[]() { return true; }),
+  EXPECT_THAT(PartitionPointsIntoLeaves(
+                  qd.points, qd.quantizer, cfg, /*pass=*/0, noop_leaf,
+                  {.is_cancelled = []() { return true; }}),
               StatusIs(absl::StatusCode::kCancelled));
   EXPECT_THAT(
       PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0,
@@ -405,7 +420,7 @@ TEST_F(PipnnImplTest, ChunksRespectBudgetAndMatchPhasedLeaves) {
 
   ASSERT_OK_AND_ASSIGN(
       parlay::sequence<parlay::sequence<GingerNodeId>> collected,
-      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0));
+      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0, {}));
   std::vector<std::vector<GingerNodeId>> phased_leaves;
   for (const parlay::sequence<GingerNodeId>& leaf : collected) {
     phased_leaves.emplace_back(leaf.begin(), leaf.end());
@@ -414,33 +429,34 @@ TEST_F(PipnnImplTest, ChunksRespectBudgetAndMatchPhasedLeaves) {
 
   for (float fraction : {0.05f, 0.1f, 0.2f, 0.3f, 0.5f, 1.0f}) {
     SCOPED_TRACE(fraction);
-    cfg.set_robust_prune_chunk_fraction(fraction);
     const size_t budget = ChunkBudget(max_leaf_points, fraction);
     std::atomic<int> in_flight = 0;
     std::atomic<size_t> chunk_points = 0;
     int num_chunks = 0;
     absl::Mutex mu;
     std::vector<std::vector<GingerNodeId>> leaves;
-    ASSERT_THAT(PartitionPointsIntoLeaves(
-                    qd.points, qd.quantizer, cfg, /*pass=*/0,
-                    [&](absl::Span<const GingerNodeId> leaf) {
-                      ++in_flight;
-                      chunk_points += leaf.size();
-                      {
-                        absl::MutexLock lock(mu);
-                        leaves.emplace_back(leaf.begin(), leaf.end());
-                      }
-                      --in_flight;
-                    },
-                    [&]() {
-                      EXPECT_EQ(in_flight, 0);
-                      EXPECT_LE(chunk_points,
-                                std::max<size_t>(budget, cfg.max_leaf_size()));
-                      chunk_points = 0;
-                      ++num_chunks;
-                    },
-                    /*is_cancelled=*/[]() { return false; }),
-                IsOk());
+    ASSERT_THAT(
+        PartitionPointsIntoLeaves(
+            qd.points, qd.quantizer, cfg, /*pass=*/0,
+            [&](absl::Span<const GingerNodeId> leaf) {
+              in_flight.fetch_add(1, std::memory_order_relaxed);
+              chunk_points.fetch_add(leaf.size(), std::memory_order_relaxed);
+              {
+                absl::MutexLock lock(mu);
+                leaves.emplace_back(leaf.begin(), leaf.end());
+              }
+              in_flight.fetch_sub(1, std::memory_order_relaxed);
+            },
+            {.chunk_fraction = fraction,
+             .on_chunk_done =
+                 [&]() {
+                   EXPECT_EQ(in_flight.load(std::memory_order_relaxed), 0);
+                   EXPECT_LE(chunk_points.load(std::memory_order_relaxed),
+                             std::max<size_t>(budget, cfg.max_leaf_size()));
+                   chunk_points.store(0, std::memory_order_relaxed);
+                   ++num_chunks;
+                 }}),
+        IsOk());
 
     if (fraction < 1.0f) {
       EXPECT_GT(num_chunks, 1);
@@ -450,6 +466,255 @@ TEST_F(PipnnImplTest, ChunksRespectBudgetAndMatchPhasedLeaves) {
     std::sort(leaves.begin(), leaves.end());
     EXPECT_EQ(leaves, phased_leaves);
   }
+}
+
+// A NaN scaling factor makes every approximate distance involving a point NaN.
+// NaN points have no leader at a distance below FLT_MAX and must be dropped,
+// while the other points must keep their finite-distance leaders.
+TEST_F(PipnnImplTest, DropsLeaderSlotsWithoutFiniteDistance) {
+  const size_t num_points = 120;
+  QuantizedData qd = MakeQuantizedData(/*dim=*/32, num_points);
+  std::vector<bool> expected_covered(num_points);
+  for (size_t i = 0; i < num_points; ++i) {
+    expected_covered[i] = i % 2 != 0;
+    if (!expected_covered[i]) {
+      qd.points.TestingOnlySetNorm(i, std::numeric_limits<float>::quiet_NaN());
+    }
+  }
+
+  // Fanouts 1, 3, 10, and 12 exercise AssignToLeadersTopK1, *TopK3, *TopK10,
+  // and the ManyToManyTurboQuantTopK path, respectively. With about half of the
+  // 16 top-level leaders at NaN distance, fanouts 10 and 12 also leave trailing
+  // slots of the other points unpopulated.
+  for (const int fanout : {1, 3, 10, 12}) {
+    SCOPED_TRACE(testing::Message() << "fanout=" << fanout);
+    PipnnConfig cfg = MakeValidPartitionConfig();
+    cfg.set_max_leaf_size(24);
+    cfg.set_min_leaf_size(6);
+    cfg.mutable_leader_selection()->set_top_level_leaders(16);
+    cfg.mutable_leader_selection()->clear_fanout_sequence();
+    cfg.mutable_leader_selection()->add_fanout_sequence(fanout);
+
+    ASSERT_OK_AND_ASSIGN(
+        parlay::sequence<parlay::sequence<GingerNodeId>> leaves,
+        PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0,
+                                  {}));
+
+    std::vector<bool> covered(num_points, false);
+    for (const parlay::sequence<GingerNodeId>& leaf : leaves) {
+      EXPECT_LE(leaf.size(), static_cast<size_t>(cfg.max_leaf_size()));
+      std::vector<GingerNodeId> ids(leaf.begin(), leaf.end());
+      std::sort(ids.begin(), ids.end());
+      EXPECT_EQ(std::adjacent_find(ids.begin(), ids.end()), ids.end())
+          << "A leaf contains the same point more than once.";
+      for (const GingerNodeId id : ids) covered[id] = true;
+    }
+    EXPECT_EQ(covered, expected_covered);
+  }
+}
+
+TEST_F(PipnnImplTest, UniquePointChunksRespectCapAndSlots) {
+  const size_t num_points = 600;
+  QuantizedData qd = MakeQuantizedData(/*dim=*/32, num_points);
+  for (size_t i = 0; i < num_points; i += 97) {
+    qd.points.TestingOnlySetNorm(i, std::numeric_limits<float>::quiet_NaN());
+  }
+  PipnnConfig cfg = MakeValidPartitionConfig();
+  cfg.set_max_leaf_size(48);
+  cfg.set_min_leaf_size(1);
+  cfg.mutable_leader_selection()->set_top_level_leaders(16);
+  cfg.mutable_leader_selection()->set_fanout_sequence(0, 3);
+  cfg.mutable_leader_selection()->set_fanout_sequence(1, 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      parlay::sequence<parlay::sequence<GingerNodeId>> expected_seq,
+      PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0, {}));
+  std::vector<std::vector<GingerNodeId>> expected;
+  for (const auto& leaf : expected_seq) {
+    if (!leaf.empty()) expected.emplace_back(leaf.begin(), leaf.end());
+  }
+  std::sort(expected.begin(), expected.end());
+
+  const auto never_cancel = []() { return false; };
+  for (size_t max_chunk : {size_t{24}, size_t{60}, size_t{200}, num_points}) {
+    SCOPED_TRACE(max_chunk);
+    const size_t cap = std::max<size_t>(max_chunk, cfg.max_leaf_size());
+    absl::Span<const GingerNodeId> cur_nodes;
+    absl::Span<const uint32_t> cur_slots;
+    int num_chunks = 0;
+    absl::Mutex mu;
+    std::vector<std::vector<GingerNodeId>> actual;
+    ASSERT_THAT(PartitionPointsIntoChunks(
+                    qd.points, qd.quantizer, cfg, /*pass=*/0, max_chunk,
+                    [&](absl::Span<const GingerNodeId> nodes,
+                        absl::Span<const uint32_t> slots) {
+                      EXPECT_LE(nodes.size(), cap);
+                      cur_nodes = nodes;
+                      cur_slots = slots;
+                    },
+                    [&](absl::Span<const GingerNodeId> leaf) {
+                      EXPECT_LE(leaf.size(),
+                                static_cast<size_t>(cfg.max_leaf_size()));
+                      EXPECT_TRUE(std::is_sorted(leaf.begin(), leaf.end()));
+                      for (GingerNodeId u : leaf) {
+                        ASSERT_LT(cur_slots[u], cur_nodes.size());
+                        EXPECT_EQ(cur_nodes[cur_slots[u]], u);
+                      }
+                      absl::MutexLock lock(mu);
+                      if (!leaf.empty()) {
+                        actual.emplace_back(leaf.begin(), leaf.end());
+                      }
+                    },
+                    [&]() {
+                      ++num_chunks;
+                      return absl::OkStatus();
+                    },
+                    never_cancel),
+                IsOk());
+    EXPECT_TRUE(max_chunk == num_points ? num_chunks == 1 : num_chunks > 1);
+    std::sort(actual.begin(), actual.end());
+    EXPECT_EQ(actual, expected);
+  }
+
+  // Per-chunk small-cluster merging stays within the cap, and errors propagate.
+  cfg.set_min_leaf_size(20);
+  EXPECT_THAT(
+      PartitionPointsIntoChunks(
+          qd.points, qd.quantizer, cfg, /*pass=*/0, /*max_chunk_points=*/100,
+          [&](absl::Span<const GingerNodeId> nodes,
+              absl::Span<const uint32_t>) { EXPECT_LE(nodes.size(), 100); },
+          [&](absl::Span<const GingerNodeId> leaf) {
+            EXPECT_LE(leaf.size(), static_cast<size_t>(cfg.max_leaf_size()));
+          },
+          []() { return absl::InternalError("stop"); }, never_cancel),
+      StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST_F(PipnnImplTest, PacksOverlappingClustersTogether) {
+  // Two separated 80-point hemispheres with fanout 3 pack into 2 chunks of 80
+  // at both depth 0 and depth 1 (point 0 is NaN so depth-1 IDs are shifted).
+  constexpr size_t kDim = 32, kHalf = 80;
+  std::vector<float> flat((2 * kHalf + 1) * kDim, 0.0f);
+  std::vector<absl::Span<const float>> spans(2 * kHalf + 1);
+  for (size_t i = 0; i < spans.size(); ++i) {
+    for (size_t d = 0; i > 0 && d < kDim; ++d) {
+      flat[i * kDim + d] = (i <= kHalf ? 1.0f : -1.0f) + 0.001f * ((i + d) % 7);
+    }
+    spans[i] = absl::MakeConstSpan(flat).subspan(i * kDim, kDim);
+  }
+  TurboQuantCodec codec(kDim, 42, TurboQuantDistanceMetric::kSquaredL2Distance);
+  ASSERT_OK_AND_ASSIGN(
+      TurboQuantDatasetSoA two_balls,
+      TurboQuantDatasetSoA::Create(
+          codec, spans,
+          {.quantization_bits = 4, .normalized_datapoints = false}));
+  two_balls.TestingOnlySetNorm(0, std::numeric_limits<float>::quiet_NaN());
+
+  PipnnConfig cfg = MakeValidPartitionConfig();
+  cfg.set_max_leaf_size(40);
+  cfg.set_min_leaf_size(10);
+  for (bool split_at_depth_1 : {false, true}) {
+    SCOPED_TRACE(split_at_depth_1);
+    auto* ls = cfg.mutable_leader_selection();
+    ls->set_top_level_leaders(split_at_depth_1 ? 1 : 12);
+    ls->set_leader_sample_rate(0.075f);
+    ls->clear_fanout_sequence();
+    if (split_at_depth_1) ls->add_fanout_sequence(1);
+    ls->add_fanout_sequence(3);
+    int chunks = 0;
+    ASSERT_THAT(
+        PartitionPointsIntoChunks(
+            two_balls, codec, cfg, /*pass=*/0, kHalf,
+            [](absl::Span<const GingerNodeId>, absl::Span<const uint32_t>) {},
+            [](absl::Span<const GingerNodeId>) {},
+            [&]() {
+              ++chunks;
+              return absl::OkStatus();
+            },
+            []() { return false; }),
+        IsOk());
+    EXPECT_EQ(chunks, 2);
+  }
+}
+
+TEST_F(PipnnImplTest, PartitionsNonContiguousInitialPointsSubsetOnly) {
+  const size_t num_total = 160;
+  QuantizedData qd = MakeQuantizedData(/*dim=*/32, num_total);
+
+  // Build a non-contiguous subset (simulating panel-padded valid token slots),
+  // leaving gaps of excluded indices throughout `[0, num_total)`.
+  std::vector<GingerNodeId> valid_points;
+  std::vector<bool> is_included(num_total, false);
+  for (size_t block = 0; block < num_total; block += 16) {
+    const size_t valid_len = 5 + (block / 16) % 9;
+    for (size_t t = 0; t < valid_len && block + t < num_total; ++t) {
+      const GingerNodeId id = static_cast<GingerNodeId>(block + t);
+      valid_points.push_back(id);
+      is_included[id] = true;
+    }
+  }
+  ASSERT_GT(valid_points.size(), 60);
+  ASSERT_LT(valid_points.size(), num_total);
+
+  PipnnConfig cfg = MakeValidPartitionConfig();
+  cfg.set_max_leaf_size(24);
+  cfg.set_min_leaf_size(6);
+
+  auto run_subset = [&](absl::Span<const GingerNodeId> subset, float fraction,
+                        std::vector<std::vector<GingerNodeId>>& out) {
+    absl::Mutex mu;
+    return PartitionPointsIntoLeaves(
+        qd.points, qd.quantizer, cfg, /*pass=*/0,
+        [&](absl::Span<const GingerNodeId> leaf) {
+          EXPECT_LE(leaf.size(), static_cast<size_t>(cfg.max_leaf_size()));
+          EXPECT_TRUE(std::is_sorted(leaf.begin(), leaf.end()));
+          absl::MutexLock lock(mu);
+          out.emplace_back(leaf.begin(), leaf.end());
+        },
+        {.chunk_fraction = fraction, .point_ids = subset});
+  };
+
+  std::vector<std::vector<GingerNodeId>> sorted_leaves;
+  ASSERT_THAT(run_subset(valid_points, /*fraction=*/1.0f, sorted_leaves),
+              IsOk());
+  std::vector<int> counts(num_total, 0);
+  for (const std::vector<GingerNodeId>& leaf : sorted_leaves) {
+    for (const GingerNodeId id : leaf) {
+      ASSERT_GE(id, 0);
+      ASSERT_LT(static_cast<size_t>(id), num_total);
+      EXPECT_TRUE(is_included[id]) << "Excluded index " << id << " in leaf";
+      ++counts[id];
+    }
+  }
+  for (size_t u = 0; u < num_total; ++u) {
+    if (is_included[u]) {
+      EXPECT_GE(counts[u], 1) << "Missing included index " << u;
+    } else {
+      EXPECT_EQ(counts[u], 0) << "Unexpected excluded index " << u;
+    }
+  }
+
+  // Unsorted input and chunked execution produce the same leaves.
+  std::vector<GingerNodeId> reversed_valid(valid_points.rbegin(),
+                                           valid_points.rend());
+  std::vector<std::vector<GingerNodeId>> reversed_leaves;
+  ASSERT_THAT(run_subset(reversed_valid, /*fraction=*/0.5f, reversed_leaves),
+              IsOk());
+  std::sort(sorted_leaves.begin(), sorted_leaves.end());
+  std::sort(reversed_leaves.begin(), reversed_leaves.end());
+  EXPECT_EQ(reversed_leaves, sorted_leaves);
+
+  // Out-of-range and duplicate point_ids are rejected.
+  const GingerNodeId kNegId[1] = {-1};
+  const GingerNodeId kOobId[1] = {static_cast<GingerNodeId>(num_total)};
+  const GingerNodeId kDupIds[3] = {10, 4, 10};
+  std::vector<std::vector<GingerNodeId>> unused;
+  EXPECT_THAT(run_subset(kNegId, /*fraction=*/1.0f, unused),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(run_subset(kOobId, /*fraction=*/1.0f, unused),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(run_subset(kDupIds, /*fraction=*/1.0f, unused),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

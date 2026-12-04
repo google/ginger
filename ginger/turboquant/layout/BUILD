@@ -25,6 +25,7 @@ cc_library(
         "//ginger/turboquant/types:distance_metric",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/log:absl_check",
+        "@abseil-cpp//absl/status",
         "@highway//:hwy",
     ],
 )
@@ -69,7 +70,6 @@ cc_library(
         ":norm_storage",
         "//ginger/turboquant/codec",
         "//ginger/turboquant/datapoint",
-        "//ginger/turboquant/datapoint:encode_datapoint",
         "//ginger/turboquant/query",
         "//ginger/turboquant/scoring:scoring_accessors",
         "//ginger/turboquant/types:distance_metric",
@@ -87,11 +87,11 @@ cc_library(
     deps = [
         ":dataset",
         ":dataset_soa_hdr",
+        ":no_init_allocator",
         ":norm_storage",
         "//ginger/internal:parallel_for_with_status",
         "//ginger/turboquant/codec",
         "//ginger/turboquant/datapoint",
-        "//ginger/turboquant/datapoint:encode_datapoint",
         "//ginger/turboquant/query",
         "//ginger/turboquant/scoring:score_4bit_soa",
         "//ginger/turboquant/scoring:score_extra_precision_soa",

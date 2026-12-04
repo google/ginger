@@ -25,7 +25,7 @@ dataset. Save it with `save_datasets = false`. This omits the raw, TurboQuant,
 and JL datasets. `LoadGingerSearcherBuilder` then returns a
 `GingerSearcherBuilder` to which you attach your dataset. The attached dataset
 must contain the exact same points in the original pre-reordering order, and
-`Build()` returns `absl::FailedPreconditionError` if it does not match the
+`Build()` returns `absl::InvalidArgumentError` if it does not match the
 dataset the index was built from. `Build()` recomputes the omitted TurboQuant
 and JL datasets from it.
 

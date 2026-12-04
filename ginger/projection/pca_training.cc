@@ -21,6 +21,7 @@
 #include <random>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -33,6 +34,7 @@
 #include "ginger/dataset.h"
 #include "ginger/projection/config.pb.h"
 #include "ginger/types.h"
+#include "ginger/internal/scheduler_reference_stub.h"
 #include "parlay/parallel.h"
 #include "parlay/primitives.h"
 
@@ -148,6 +150,7 @@ GingerNodeId GetSampleSize(const PcaProjectionConfig& config,
     case PcaProjectionConfig::Sampling::STRATEGY_NOT_SET:
       return dataset_size;
   }
+  ABSL_UNREACHABLE();
 }
 
 SpanDataset CreateTrainingDataset(const SpanDataset& dataset,
@@ -164,6 +167,7 @@ SpanDataset CreateTrainingDataset(const SpanDataset& dataset,
 
   SpanDataset training_dataset(sample_size, dataset.dimensionality(),
                                dataset.coordinate_type());
+  ginger::internal::ParallelSchedulerReference scheduler;
   parlay::parallel_for(0, sample_size, [&](size_t i) {
     training_dataset.SetBytes(i, dataset.get_bytes(indices[i]));
   });
@@ -246,6 +250,7 @@ Eigen::MatrixXd ComputeCovarianceMatrix(const SpanDataset& dataset) {
   const size_t dim = dataset.dimensionality();
   ABSL_CHECK_GT(dim, 0);
 
+  ginger::internal::ParallelSchedulerReference scheduler;
   const Eigen::VectorXf mean_vec = ComputeMeanVector(dataset).cast<float>();
 
   struct LocalState {
@@ -401,10 +406,6 @@ absl::StatusOr<Eigen::MatrixXf> TrainPca(const PcaProjectionConfig& config,
         "The dataset must contain at least 2 points for PCA.");
   }
   const int32_t input_dim = dataset.dimensionality();
-  if (input_dim == 0) {
-    return absl::InvalidArgumentError(
-        "The dataset must have a non-zero dimension.");
-  }
   ABSL_RETURN_IF_ERROR(internal::ValidateConfig(config, input_dim));
 
   // We compute the dimension of the PCA projection based on two settings:

@@ -189,5 +189,49 @@ TEST(VarintCodecDeathTest, NegativeValueInActualRun) {
   EXPECT_DEATH(encoder.Encode(-1), "value >= 0");
 }
 
+TEST(VarintCodecTest, NextCheckedRejectsTruncatedAndOverflowingVarints) {
+  // Empty buffer leaves cursor unchanged.
+  {
+    VarintDecoder decoder({});
+    GingerNodeId value = 123;
+    EXPECT_FALSE(decoder.NextChecked(&value));
+    EXPECT_EQ(value, 123);
+    EXPECT_TRUE(decoder.Remaining().empty());
+  }
+  // Truncated 2-, 3-, 4-, and 5-byte prefix-varints.
+  const std::vector<std::vector<uint8_t>> truncated = {
+      {0x80},                    // 2-byte prefix, only 1 byte
+      {0xc0, 0x01},              // 3-byte prefix, only 2 bytes
+      {0xe0, 0x01, 0x02},        // 4-byte prefix, only 3 bytes
+      {0xff, 0x01, 0x02, 0x03},  // 5-byte prefix, only 4 bytes
+  };
+  for (const auto& bytes : truncated) {
+    VarintDecoder decoder(bytes);
+    GingerNodeId value = 77;
+    EXPECT_FALSE(decoder.NextChecked(&value));
+    EXPECT_EQ(value, 77);
+    EXPECT_EQ(decoder.Remaining().size(), bytes.size());
+  }
+  // Value > INT32_MAX (0x80000000 encoded as 5-byte varint).
+  {
+    const std::vector<uint8_t> too_large = {0xff, 0x00, 0x00, 0x00, 0x80};
+    VarintDecoder decoder(too_large);
+    GingerNodeId value = 55;
+    EXPECT_FALSE(decoder.NextChecked(&value));
+    EXPECT_EQ(value, 55);
+    EXPECT_EQ(decoder.Remaining().size(), too_large.size());
+  }
+  // Valid 1-byte followed by truncated 2-byte leaves cursor after the 1-byte.
+  {
+    const std::vector<uint8_t> partial = {42, 0x80};
+    VarintDecoder decoder(partial);
+    GingerNodeId value = 0;
+    EXPECT_TRUE(decoder.NextChecked(&value));
+    EXPECT_EQ(value, 42);
+    EXPECT_FALSE(decoder.NextChecked(&value));
+    EXPECT_EQ(decoder.Remaining().size(), 1);
+  }
+}
+
 }  // namespace
 }  // namespace ginger

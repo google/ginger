@@ -60,7 +60,6 @@ std::pair<TurboQuantCodec, TurboQuantDatasetSoA> MakeQuantizedPoints(
       TurboQuantDatasetOptions{
           .pad_to_cache_line_size = false,
           .quantization_bits = 4,
-          .store_query_byte_sums = false,
           .normalized_datapoints = normalized_datapoints,
           .scaling_storage_mode = ScalingStorageMode::kSeparateArray});
   ABSL_CHECK_OK(bp);

@@ -34,7 +34,7 @@
 #include <cstdint>
 #include <tuple>
 
-#include "ginger/turboquant/many_to_many/vec_group-inl.h"
+#include "ginger/turboquant/simd/vec_group-inl.h"
 #include "hwy/highway.h"
 
 namespace ginger {

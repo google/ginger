@@ -25,11 +25,6 @@
 
 namespace ginger {
 
-// Extracts the robust pruning alpha from `config`, returning an error if both
-// the deprecated `robust_prune_alpha` and `prune_config` are set.
-// TODO: Remove once config.robust_prune_alpha is deleted.
-absl::StatusOr<float> GetRobustPruneAlpha(const PipnnConfig& config);
-
 // Builds a PiPNN approximate nearest neighbor graph index, see
 // https://arxiv.org/abs/2602.21247.
 absl::StatusOr<FlatGraph> BuildPipnnIndex(

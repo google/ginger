@@ -21,12 +21,13 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
-#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
+#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -37,8 +38,10 @@
 #include "absl/types/span.h"
 #include "ginger/dataset.h"
 #include "ginger/distance/distance.h"
+#include "ginger/internal/parallel_for_with_status.h"
 #include "ginger/pipnn/config.pb.h"
 #include "ginger/pipnn/pipnn_impl.h"
+#include "ginger/turboquant/codebooks/codebooks.h"
 #include "ginger/turboquant/codec/codec.h"
 #include "ginger/turboquant/layout/dataset_soa.h"
 #include "ginger/turboquant/many_to_many/index_subset.h"
@@ -55,6 +58,7 @@
 namespace ginger {
 namespace {
 
+using ::ginger::pipnn_internal::PartitionPointsIntoChunks;
 using ::ginger::pipnn_internal::PartitionPointsIntoLeaves;
 using ::ginger::pipnn_internal::ValidatePipnnPartitioningConfig;
 
@@ -65,10 +69,16 @@ absl::Status CheckCancelled(const std::function<bool()>& is_cancelled) {
   return absl::OkStatus();
 }
 
-// Co-locates per-node synchronization and reservoir metadata to touch a single
-// cache line per node update and reduce cross-thread false sharing.
-struct alignas(32) NodeReservoirState {
+// The candidate buffer of node `u` is guarded by lock `u % kNumStripedLocks`.
+// Sharing locks between nodes keeps their memory independent of the number of
+// nodes.
+constexpr size_t kNumStripedLocks = 4096;
+
+struct alignas(ABSL_CACHELINE_SIZE) StripedLock {
   absl::Mutex mutex;
+};
+
+struct NodeReservoirState {
   std::atomic<uint64_t> threshold_packed{std::numeric_limits<uint64_t>::max()};
   uint32_t size = 0;
 };
@@ -117,10 +127,20 @@ void CompactNodeCandidates(uint64_t* ptr, uint32_t& size,
     size = static_cast<uint32_t>(max_candidates);
     threshold_atomic.store(ptr[max_candidates - 1], std::memory_order_relaxed);
   } else {
+    // Keep the current threshold, which may come from `max_distances`.
     size = static_cast<uint32_t>(unique_count);
-    threshold_atomic.store(std::numeric_limits<uint64_t>::max(),
-                           std::memory_order_relaxed);
   }
+}
+
+// Returns the slot of node `u`: `node_to_slot[u]`, or `u` if `node_to_slot` is
+// empty.
+size_t SlotOf(absl::Span<const uint32_t> node_to_slot, GingerNodeId u) {
+  return node_to_slot.empty() ? static_cast<size_t>(u) : node_to_slot[u];
+}
+
+// Returns the node in slot `s`: `nodes[s]`, or `s` if `nodes` is empty.
+GingerNodeId NodeAt(absl::Span<const GingerNodeId> nodes, size_t s) {
+  return nodes.empty() ? static_cast<GingerNodeId>(s) : nodes[s];
 }
 
 // Compares all pairs of points in `leaf` using 4-bit TurboQuant distances and
@@ -129,16 +149,21 @@ void CompactNodeCandidates(uint64_t* ptr, uint32_t& size,
 // `MakeCandidateKey`) starting at `candidates + u * capacity_per_node`, and is
 // compacted to its `max_candidates` smallest unique keys whenever it fills up.
 // Safe to call concurrently: the buffer of node `u` is only accessed while
-// holding `node_states[u].mutex`.
+// holding its lock in `locks`.
+// With a non-empty `node_to_slot`, the slot of `u` (see `SlotOf`) takes the
+// place of `u` in `candidates`, `node_states` and `locks`.
 void ProcessLeaf(const TurboQuantDatasetSoA& points,
-                 absl::Span<const GingerNodeId> leaf, size_t max_candidates,
+                 absl::Span<const GingerNodeId> leaf,
+                 absl::Span<const uint32_t> node_to_slot, size_t max_candidates,
                  size_t capacity_per_node, uint64_t* candidates,
-                 absl::Span<NodeReservoirState> node_states) {
+                 absl::Span<NodeReservoirState> node_states,
+                 absl::Span<StripedLock> locks) {
   const size_t leaf_size = leaf.size();
   if (leaf_size <= 1) return;
+  ABSL_DCHECK(absl::c_is_sorted(leaf));
 
   const int leaf_k =
-      static_cast<int>(std::min<size_t>(leaf_size, max_candidates + 1));
+      static_cast<int>(std::min<size_t>(leaf_size - 1, max_candidates));
   thread_local ManyToManyTopKState state;
   thread_local std::vector<uint64_t> leaf_thresholds;
   thread_local std::vector<float> initial_thresholds;
@@ -151,11 +176,12 @@ void ProcessLeaf(const TurboQuantDatasetSoA& points,
     query_candidates.resize(leaf_k);
   }
   for (size_t q_idx = 0; q_idx < leaf_size; ++q_idx) {
-    const uint64_t cur_thresh = node_states[leaf[q_idx]].threshold_packed.load(
-        std::memory_order_relaxed);
+    const size_t slot = SlotOf(node_to_slot, leaf[q_idx]);
+    const uint64_t cur_thresh =
+        node_states[slot].threshold_packed.load(std::memory_order_relaxed);
     leaf_thresholds[q_idx] = cur_thresh;
-    // `ManyToManyTurboQuantTopK` only collects scores strictly below the
-    // initial threshold. Using
+    // `ManyToManyTurboQuantSymmetricTopK` only collects scores strictly below
+    // the initial threshold. Using
     // `nextafter(CandidateKeyDistance(cur_thresh), +inf)` keeps all scores
     // `s <= CandidateKeyDistance(cur_thresh)` so equal-distance ties with
     // smaller global `node_id`s are still considered.
@@ -166,9 +192,10 @@ void ProcessLeaf(const TurboQuantDatasetSoA& points,
                              std::numeric_limits<float>::infinity());
   }
 
-  const absl::Span<const TopKResult> results = ManyToManyTurboQuantTopK(
-      points, points, IndexSubset::Gathered(leaf), IndexSubset::Gathered(leaf),
-      leaf_k, state, absl::MakeConstSpan(initial_thresholds).first(leaf_size));
+  const absl::Span<const TopKResult> results =
+      ManyToManyTurboQuantSymmetricTopK(
+          points, IndexSubset::Gathered(leaf), leaf_k, state,
+          absl::MakeConstSpan(initial_thresholds).first(leaf_size));
 
   for (size_t q_idx = 0; q_idx < leaf_size; ++q_idx) {
     const GingerNodeId u = leaf[q_idx];
@@ -180,7 +207,6 @@ void ProcessLeaf(const TurboQuantDatasetSoA& points,
       // at the end with an out-of-range `db_idx` if fewer than `leaf_k` scores
       // are below the initial threshold.
       if (result.db_idx >= leaf_size) break;
-      if (result.db_idx == q_idx) continue;
       const GingerNodeId v = leaf[result.db_idx];
       if (v == u) continue;
       const uint64_t key = MakeCandidateKey(result.distance, v);
@@ -189,10 +215,10 @@ void ProcessLeaf(const TurboQuantDatasetSoA& points,
     }
     if (valid_count == 0) continue;
 
-    NodeReservoirState& u_state = node_states[u];
-    uint64_t* node_buf =
-        candidates + static_cast<size_t>(u) * capacity_per_node;
-    absl::MutexLock lock(u_state.mutex);
+    const size_t slot = SlotOf(node_to_slot, u);
+    absl::MutexLock lock(locks[slot % kNumStripedLocks].mutex);
+    NodeReservoirState& u_state = node_states[slot];
+    uint64_t* node_buf = candidates + slot * capacity_per_node;
     uint64_t thresh = u_state.threshold_packed.load(std::memory_order_relaxed);
     for (size_t r = 0; r < valid_count; ++r) {
       if (query_candidates[r] >= thresh) continue;
@@ -237,15 +263,19 @@ absl::Status ComputeExtraPrecisionDistances(
 }
 
 // Deduplicates `candidate_keys` (the candidate buffer of node `u`) in place and
-// returns up to `max_candidates` unique neighbors sorted ascending by 4-bit
-// TurboQuant distance. If reranking is enabled, the neighbors are instead
-// reranked and sorted by exact float distance (if `float_dataset != nullptr`)
-// or else by TurboQuant extra-precision distance (if
-// `points.extra_bits_per_dim() > 0`), and only the best `k` are returned.
-std::vector<DistanceAndId> DeduplicateAndRerank(
-    const TurboQuantDatasetSoA& points, const TurboQuantCodec& quantizer,
-    const SpanDataset* float_dataset, int k, size_t max_candidates,
-    GingerNodeId u, absl::Span<uint64_t> candidate_keys) {
+// fills `neighbors` with up to `max_candidates` unique neighbors sorted
+// ascending by 4-bit TurboQuant distance. If reranking is enabled, the
+// neighbors are instead reranked and sorted by exact float distance (if
+// `float_dataset != nullptr`) or else by TurboQuant extra-precision distance
+// (if `points.extra_bits_per_dim() > 0`), and only the best `k` are kept.
+// Neighbors with a final distance above `max_distance` are dropped.
+void DeduplicateAndRerank(const TurboQuantDatasetSoA& points,
+                          const TurboQuantCodec& quantizer,
+                          const SpanDataset* float_dataset, int k,
+                          size_t max_candidates, GingerNodeId u,
+                          float max_distance,
+                          absl::Span<uint64_t> candidate_keys,
+                          std::vector<DistanceAndId>& neighbors) {
   const bool use_float_rerank = (float_dataset != nullptr);
   const bool use_extra_precision_rerank =
       (!use_float_rerank && points.extra_bits_per_dim() > 0);
@@ -254,7 +284,7 @@ std::vector<DistanceAndId> DeduplicateAndRerank(
       candidate_keys.data(), candidate_keys.size());
   const size_t m = std::min<size_t>(unique_count, max_candidates);
 
-  std::vector<DistanceAndId> neighbors(m);
+  neighbors.resize(m);
   for (size_t j = 0; j < m; ++j) {
     const uint64_t item = candidate_keys[j];
     const GingerNodeId neighbor_id = CandidateKeyId(item);
@@ -276,20 +306,39 @@ std::vector<DistanceAndId> DeduplicateAndRerank(
                                                  absl::MakeSpan(neighbors)));
   }
 
-  if (should_rerank) {
-    if (neighbors.size() > static_cast<size_t>(k)) {
-      absl::c_nth_element(neighbors, neighbors.begin() + k);
-      neighbors.resize(k);
-    }
-    absl::c_sort(neighbors);
+  if (max_distance < std::numeric_limits<float>::infinity()) {
+    std::erase_if(neighbors, [max_distance](const DistanceAndId& neighbor) {
+      return neighbor.distance > max_distance;
+    });
   }
-  return neighbors;
+
+  if (should_rerank && !neighbors.empty()) {
+    // Select and sort the best `k` neighbors as packed keys, which is faster
+    // than sorting `DistanceAndId`s. The 4-bit keys in `candidate_keys` are no
+    // longer needed, so their storage is reused.
+    const size_t remaining = neighbors.size();
+    for (size_t j = 0; j < remaining; ++j) {
+      candidate_keys[j] =
+          MakeCandidateKey(neighbors[j].distance, neighbors[j].id);
+    }
+    const size_t num_kept = std::min<size_t>(remaining, k);
+    hwy::VQPartialSort(candidate_keys.data(), remaining, num_kept,
+                       hwy::SortAscending());
+    neighbors.resize(num_kept);
+    for (size_t j = 0; j < num_kept; ++j) {
+      neighbors[j] = DistanceAndId{
+          .distance = CandidateKeyDistance(candidate_keys[j]),
+          .id = CandidateKeyId(candidate_keys[j]),
+      };
+    }
+  }
 }
 
 absl::Status ValidatePipnnKnnArgs(const TurboQuantDatasetSoA& points,
                                   const PipnnConfig& pipnn_config, int k,
                                   int overretrieve_factor,
-                                  const SpanDataset* float_dataset) {
+                                  const SpanDataset* float_dataset,
+                                  absl::Span<const float> max_distances) {
   if (k <= 0) {
     return absl::InvalidArgumentError("k must be positive.");
   }
@@ -308,23 +357,241 @@ absl::Status ValidatePipnnKnnArgs(const TurboQuantDatasetSoA& points,
           "float_dataset must have coordinate_type == kFloat.");
     }
   }
+  if (!max_distances.empty() &&
+      max_distances.size() != points.num_datapoints()) {
+    return absl::InvalidArgumentError(
+        "max_distances size must match points.num_datapoints().");
+  }
   return absl::OkStatus();
 }
 
+struct CandidateBuffers {
+  CandidateBuffers() : locks(kNumStripedLocks) {}
+
+  // Makes room for `num_nodes` nodes with `capacity_per_node` candidates each
+  // and clears their state.
+  void Reset(size_t num_nodes, size_t capacity_per_node) {
+    // NOMUTANTS -- a buffer that is too small is only caught by sanitizers.
+    const size_t num_candidates = num_nodes * capacity_per_node;
+    // Larger buffers are allocated only after the old ones are freed.
+    if (candidates_capacity < num_candidates) {
+      candidates.reset();
+      candidates = hwy::AllocateAligned<uint64_t>(num_candidates);
+      candidates_capacity = num_candidates;
+    }
+    if (node_states.size() < num_nodes) {
+      node_states = std::vector<NodeReservoirState>();
+      node_states = std::vector<NodeReservoirState>(num_nodes);
+      return;
+    }
+    parlay::parallel_for(0, num_nodes, [&](size_t u) {
+      node_states[u].threshold_packed.store(
+          std::numeric_limits<uint64_t>::max(), std::memory_order_relaxed);
+      node_states[u].size = 0;
+    });
+  }
+
+  std::vector<StripedLock> locks;
+  hwy::AlignedFreeUniquePtr<uint64_t[]> candidates;
+  size_t candidates_capacity = 0;
+  std::vector<NodeReservoirState> node_states;
+};
+
+// The 4-bit distances used for leaf scoring can only be compared with
+// `max_distances` if they are the final distances, or if they are reranked
+// with extra-precision distances on normalized points. In the second case,
+// the 4-bit distance of two unit vectors deviates from their extra-precision
+// distance with a standard deviation of about sqrt(2 * k4BitDistortion /
+// dimensionality) for dot product and twice that for squared L2, and we keep
+// candidates up to `kLeafBoundSigmas` standard deviations above the bound.
+// Returns the slack to add to `max_distances`, or `std::nullopt` if the
+// distances cannot be compared.
+std::optional<float> LeafThresholdSlack(const TurboQuantDatasetSoA& points,
+                                        const TurboQuantCodec& quantizer,
+                                        const SpanDataset* float_dataset) {
+  if (float_dataset != nullptr) return std::nullopt;
+  // NOMUTANTS -- without the thresholds, the same neighbors are found slower.
+  if (points.extra_bits_per_dim() == 0) return 0.0f;
+  if (!points.normalized_datapoints()) return std::nullopt;
+  constexpr float kLeafBoundSigmas = 3.5f;
+  const bool is_l2 =
+      quantizer.metric() == TurboQuantDistanceMetric::kSquaredL2Distance;
+  return kLeafBoundSigmas * (is_l2 ? 2.0f : 1.0f) *
+         std::sqrt(2.0f * turboquant_codebooks::k4BitDistortion /
+                   static_cast<float>(points.dimensionality()));
+}
+
+// Builds the neighbors of one chunk of nodes at a time: `StartChunk` makes room
+// for the candidates of the chunk's nodes in `buffers`, `AddLeaf` collects
+// them, and `EmitChunk` reranks and emits them. An unchunked build is a single
+// chunk with all nodes.
+class KnnChunkBuilder {
+ public:
+  KnnChunkBuilder(const TurboQuantDatasetSoA& points,
+                  const TurboQuantCodec& quantizer,
+                  const SpanDataset* float_dataset, int k,
+                  int overretrieve_factor,
+                  absl::Span<const float> max_distances, bool chunked,
+                  bool skip_empty, const std::function<bool()>& is_cancelled,
+                  AddNeighborsCallback add_neighbors, CandidateBuffers& buffers)
+      : points_(points),
+        quantizer_(quantizer),
+        float_dataset_(float_dataset),
+        k_(k),
+        chunked_(chunked),
+        skip_empty_(skip_empty),
+        is_cancelled_(is_cancelled),
+        add_neighbors_(add_neighbors),
+        buffers_(buffers),
+        leaf_threshold_slack_(
+            LeafThresholdSlack(points, quantizer, float_dataset)) {
+    const bool should_rerank =
+        float_dataset != nullptr || points.extra_bits_per_dim() > 0;
+    // NOMUTANTS -- exact-by-1 overretrieval count is a heuristic knob.
+    max_candidates_ = should_rerank
+                          ? static_cast<size_t>(overretrieve_factor) * k
+                          : static_cast<size_t>(k);
+    // NOMUTANTS -- compaction slack only affects compaction frequency.
+    const size_t slack = std::min<size_t>(
+        max_candidates_, std::max<size_t>(4, max_candidates_ / 4));
+    capacity_per_node_ = max_candidates_ + slack;
+    if (chunked) {
+      tightened_bounds_.assign(points.num_datapoints(),
+                               std::numeric_limits<float>::infinity());
+      if (!max_distances.empty()) {
+        absl::c_copy(max_distances, tightened_bounds_.begin());
+      }
+    }
+    bounds_ = chunked ? absl::MakeConstSpan(tightened_bounds_) : max_distances;
+  }
+
+  KnnChunkBuilder(const KnnChunkBuilder&) = delete;
+  KnnChunkBuilder& operator=(const KnnChunkBuilder&) = delete;
+
+  // Sizes `buffers` for up to `num_nodes` nodes so later chunks do not
+  // reallocate them.
+  void Reserve(size_t num_nodes) {
+    // NOMUTANTS -- otherwise, the chunks grow the buffers as needed.
+    buffers_.Reset(num_nodes, capacity_per_node_);
+  }
+
+  // Starts a chunk with `nodes`, with node `u` in slot `node_to_slot[u]`. With
+  // empty spans, the chunk holds all nodes, with node `u` in slot `u`.
+  void StartChunk(absl::Span<const GingerNodeId> nodes,
+                  absl::Span<const uint32_t> node_to_slot) {
+    chunk_nodes_ = nodes;
+    node_to_slot_ = node_to_slot;
+    num_slots_ = nodes.empty() ? points_.num_datapoints() : nodes.size();
+    buffers_.Reset(num_slots_, capacity_per_node_);
+    if (bounds_.empty() || !leaf_threshold_slack_.has_value()) return;
+    // NOMUTANTS -- without the thresholds, the same neighbors are found slower.
+    parlay::parallel_for(0, num_slots_, [&](size_t s) {
+      const GingerNodeId u = NodeAt(chunk_nodes_, s);
+      const float bound = bounds_[u] + *leaf_threshold_slack_;
+      if (bound < std::numeric_limits<float>::infinity()) {
+        // The largest id keeps all candidates at exactly the bound.
+        buffers_.node_states[s].threshold_packed.store(
+            MakeCandidateKey(bound, GingerNodeId{-1}),
+            std::memory_order_relaxed);
+      }
+    });
+  }
+
+  // Adds the candidates found in `leaf`. Safe to call concurrently.
+  void AddLeaf(absl::Span<const GingerNodeId> leaf) {
+    ProcessLeaf(points_, leaf, node_to_slot_, max_candidates_,
+                capacity_per_node_, buffers_.candidates.get(),
+                absl::MakeSpan(buffers_.node_states),
+                absl::MakeSpan(buffers_.locks));
+  }
+
+  // Reranks the candidates of the chunk's nodes and emits their neighbors.
+  absl::Status EmitChunk() {
+    ABSL_RETURN_IF_ERROR(CheckCancelled(is_cancelled_));
+    const absl::Time rerank_start = absl::Now();
+    // Set once the build is cancelled or a callback fails, so that the
+    // remaining nodes are skipped.
+    std::atomic<bool> stopped = false;
+    absl::Status chunk_status =
+        parallel_for_with_status(0, num_slots_, [&](size_t s) -> absl::Status {
+          if (stopped.load(std::memory_order_relaxed)) return absl::OkStatus();
+          if (is_cancelled_()) {
+            stopped.store(true, std::memory_order_relaxed);
+            return absl::CancelledError();
+          }
+          const GingerNodeId u = NodeAt(chunk_nodes_, s);
+          const absl::Span<uint64_t> candidate_keys =
+              absl::MakeSpan(buffers_.candidates.get() + s * capacity_per_node_,
+                             buffers_.node_states[s].size);
+          thread_local std::vector<DistanceAndId> neighbors;
+          DeduplicateAndRerank(
+              points_, quantizer_, float_dataset_, k_, max_candidates_, u,
+              bounds_.empty() ? std::numeric_limits<float>::infinity()
+                              : bounds_[u],
+              candidate_keys, neighbors);
+          if (chunked_ && neighbors.size() == static_cast<size_t>(k_)) {
+            tightened_bounds_[u] =
+                std::min(tightened_bounds_[u], neighbors.back().distance);
+          }
+          if (skip_empty_ && neighbors.empty()) return absl::OkStatus();
+          absl::Status status = add_neighbors_(u, neighbors);
+          if (!status.ok()) stopped.store(true, std::memory_order_relaxed);
+          return status;
+        });
+    rerank_time_ += absl::Now() - rerank_start;
+    return chunk_status;
+  }
+
+  // The total time spent in `EmitChunk`.
+  absl::Duration rerank_time() const { return rerank_time_; }
+
+ private:
+  const TurboQuantDatasetSoA& points_;
+  const TurboQuantCodec& quantizer_;
+  const SpanDataset* float_dataset_;
+  int k_;
+  bool chunked_;
+  bool skip_empty_;
+  const std::function<bool()>& is_cancelled_;
+  AddNeighborsCallback add_neighbors_;
+  CandidateBuffers& buffers_;
+  std::optional<float> leaf_threshold_slack_;
+  size_t max_candidates_ = 0;
+  size_t capacity_per_node_ = 0;
+  // Only used by a chunked build.
+  std::vector<float> tightened_bounds_;
+  absl::Span<const float> bounds_;
+  // The current chunk; see `StartChunk`.
+  absl::Span<const GingerNodeId> chunk_nodes_;
+  absl::Span<const uint32_t> node_to_slot_;
+  size_t num_slots_ = 0;
+  absl::Duration rerank_time_;
+};
+
 }  // namespace
+
+struct PipnnKnnWorkspace::Impl {
+  CandidateBuffers buffers;
+};
+
+PipnnKnnWorkspace::PipnnKnnWorkspace() : impl_(std::make_unique<Impl>()) {}
+PipnnKnnWorkspace::~PipnnKnnWorkspace() = default;
 
 absl::Status BuildPipnnKnnGraph(const TurboQuantDatasetSoA& points,
                                 const TurboQuantCodec& quantizer,
                                 const PipnnConfig& pipnn_config, int k,
                                 int overretrieve_factor,
                                 AddNeighborsCallback add_neighbors,
-                                const SpanDataset* float_dataset,
-                                const std::function<bool()>& is_cancelled) {
+                                const PipnnKnnOptions& options) {
   ginger::internal::ParallelSchedulerReference scheduler;
-  ABSL_RETURN_IF_ERROR(ValidatePipnnKnnArgs(
-      points, pipnn_config, k, overretrieve_factor, float_dataset));
-  const std::function<bool()> cancel_fn =
-      is_cancelled != nullptr ? is_cancelled : []() { return false; };
+  const SpanDataset* float_dataset = options.float_dataset;
+  const absl::Span<const float> max_distances = options.max_distances;
+  ABSL_RETURN_IF_ERROR(ValidatePipnnKnnArgs(points, pipnn_config, k,
+                                            overretrieve_factor, float_dataset,
+                                            max_distances));
+  const std::function<bool()> cancel_fn = options.is_cancelled != nullptr
+                                              ? options.is_cancelled
+                                              : []() { return false; };
   ABSL_RETURN_IF_ERROR(CheckCancelled(cancel_fn));
   const size_t num_nodes = points.num_datapoints();
   if (num_nodes == 0) {
@@ -340,51 +607,59 @@ absl::Status BuildPipnnKnnGraph(const TurboQuantDatasetSoA& points,
                    << ", max_leaf_size=" << pipnn_config.max_leaf_size() << ".";
   }
 
-  const bool use_float_rerank = (float_dataset != nullptr);
-  const bool use_extra_precision_rerank =
-      (!use_float_rerank && points.extra_bits_per_dim() > 0);
-  const bool should_rerank = use_float_rerank || use_extra_precision_rerank;
+  std::optional<PipnnKnnWorkspace> local_workspace;
+  // NOMUTANTS -- a temporary workspace gives the same graph.
+  PipnnKnnWorkspace::Impl& workspace = options.workspace != nullptr
+                                           ? *options.workspace->impl_
+                                           : *local_workspace.emplace().impl_;
+  const size_t max_chunk_points = options.max_chunk_points;
+  const bool chunked =
+      max_chunk_points > 0 && num_nodes > max_chunk_points &&
+      num_nodes > static_cast<size_t>(pipnn_config.max_leaf_size());
 
-  const size_t max_candidates =
-      should_rerank ? static_cast<size_t>(overretrieve_factor) * k
-                    : static_cast<size_t>(k);
-  const size_t capacity_per_node = 2 * max_candidates;
+  KnnChunkBuilder builder(points, quantizer, float_dataset, k,
+                          overretrieve_factor, max_distances, chunked,
+                          /*skip_empty=*/max_chunk_points > 0, cancel_fn,
+                          add_neighbors, workspace.buffers);
+  auto on_leaf = [&](absl::Span<const GingerNodeId> leaf) {
+    builder.AddLeaf(leaf);
+  };
 
-  hwy::AlignedFreeUniquePtr<uint64_t[]> candidates =
-      hwy::AllocateAligned<uint64_t>(num_nodes * capacity_per_node);
-  std::vector<NodeReservoirState> node_states(num_nodes);
+  if (chunked) {
+    builder.Reserve(
+        std::max<size_t>(max_chunk_points, pipnn_config.max_leaf_size()));
+  } else {
+    builder.StartChunk(/*nodes=*/{}, /*node_to_slot=*/{});
+  }
 
   for (int pass = 0; pass < pipnn_config.num_passes(); ++pass) {
     const absl::Time pass_start = absl::Now();
-    ABSL_RETURN_IF_ERROR(PartitionPointsIntoLeaves(
-        points, quantizer, pipnn_config, pass,
-        [&](absl::Span<const GingerNodeId> leaf) {
-          ProcessLeaf(points, leaf, max_candidates, capacity_per_node,
-                      candidates.get(), absl::MakeSpan(node_states));
-        },
-        /*on_chunk_done=*/[]() {}, cancel_fn));
+    if (chunked) {
+      ABSL_RETURN_IF_ERROR(PartitionPointsIntoChunks(
+          points, quantizer, pipnn_config, pass, max_chunk_points,
+          [&](absl::Span<const GingerNodeId> nodes,
+              absl::Span<const uint32_t> node_to_slot) {
+            builder.StartChunk(nodes, node_to_slot);
+          },
+          on_leaf, [&]() { return builder.EmitChunk(); }, cancel_fn));
+    } else {
+      ABSL_RETURN_IF_ERROR(
+          PartitionPointsIntoLeaves(points, quantizer, pipnn_config, pass,
+                                    on_leaf, {.is_cancelled = cancel_fn}));
+    }
     if (pipnn_config.print_stats()) {
       ABSL_LOG(INFO) << "PiPNN k-NN pass " << pass << " finished in "
                      << absl::Now() - pass_start;
     }
   }
 
-  ABSL_RETURN_IF_ERROR(CheckCancelled(cancel_fn));
-
-  const absl::Time rerank_start = absl::Now();
-
-  parlay::parallel_for(0, num_nodes, [&](size_t u) {
-    const absl::Span<uint64_t> candidate_keys = absl::MakeSpan(
-        candidates.get() + u * capacity_per_node, node_states[u].size);
-    std::vector<DistanceAndId> neighbors = DeduplicateAndRerank(
-        points, quantizer, float_dataset, k, max_candidates,
-        static_cast<GingerNodeId>(u), candidate_keys);
-    add_neighbors(static_cast<GingerNodeId>(u), std::move(neighbors));
-  });
+  if (!chunked) {
+    ABSL_RETURN_IF_ERROR(builder.EmitChunk());
+  }
 
   if (pipnn_config.print_stats()) {
     ABSL_LOG(INFO) << "PiPNN k-NN deduplication and reranking finished in "
-                   << absl::Now() - rerank_start;
+                   << builder.rerank_time();
     ABSL_LOG(INFO) << "PiPNN k-NN graph build finished in "
                    << absl::Now() - total_start;
   }

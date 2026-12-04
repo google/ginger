@@ -143,7 +143,6 @@ class GingerSearcherBuilderTest : public ::testing::Test {
                           TurboQuantDatasetOptions{
                               .pad_to_cache_line_size = false,
                               .quantization_bits = 4,
-                              .store_query_byte_sums = false,
                               .normalized_datapoints = normalized_datapoints}));
 
     for (GingerNodeId i = 0; i < num_points; ++i) {
@@ -271,7 +270,7 @@ TEST_F(GingerSearcherBuilderTest, BuildVamanaWithUint8DatasetAndTurboQuant) {
 TEST_F(GingerSearcherBuilderTest, BuildPipnnWithInt8DatasetAndTurboQuant) {
   GingerSearcherConfig config;
   config.set_distance_metric(SQUARED_L2);
-  config.mutable_pipnn_config()->set_robust_prune_alpha(1.0f);
+  config.mutable_pipnn_config()->mutable_prune_config()->set_alpha(1.0f);
   config.mutable_pipnn_config()->set_max_degree(4);
   config.mutable_pipnn_config()->set_max_leaf_size(10);
   config.mutable_pipnn_config()->set_min_leaf_size(2);
@@ -329,7 +328,7 @@ TEST_F(GingerSearcherBuilderTest, VamanaBuildStopsWhenCancelled) {
 TEST_F(GingerSearcherBuilderTest, PipnnBuildStopsWhenCancelled) {
   GingerSearcherConfig config;
   config.set_distance_metric(SQUARED_L2);
-  config.mutable_pipnn_config()->set_robust_prune_alpha(1.0f);
+  config.mutable_pipnn_config()->mutable_prune_config()->set_alpha(1.0f);
   config.mutable_pipnn_config()->set_max_degree(4);
   config.mutable_pipnn_config()->set_max_leaf_size(10);
   config.mutable_pipnn_config()->set_min_leaf_size(2);
@@ -366,7 +365,7 @@ TEST_F(GingerSearcherBuilderTest, PipnnBuildStopsWhenCancelled) {
 TEST_F(GingerSearcherBuilderTest, BuildPipnnWithUint8DatasetWithoutTurboQuant) {
   GingerSearcherConfig config;
   config.set_distance_metric(SQUARED_L2);
-  config.mutable_pipnn_config()->set_robust_prune_alpha(1.0f);
+  config.mutable_pipnn_config()->mutable_prune_config()->set_alpha(1.0f);
   config.mutable_pipnn_config()->set_max_degree(4);
   config.mutable_pipnn_config()->set_max_leaf_size(10);
   config.mutable_pipnn_config()->set_min_leaf_size(2);
@@ -459,16 +458,6 @@ TEST_F(GingerSearcherBuilderTest, ValidateAlphaBoundsForMetrics) {
                          HasSubstr("robust_prune alpha must be >= 1.0")));
   }
 
-  // PiPNN with robust_prune_alpha < 1.0 must fail
-  {
-    GingerSearcherConfig config;
-    config.set_distance_metric(DOT_PRODUCT);
-    config.mutable_pipnn_config()->set_robust_prune_alpha(0.5f);
-    EXPECT_THAT(GingerSearcherBuilder(config).AddDataset(dataset).Build(),
-                StatusIs(absl::StatusCode::kInvalidArgument,
-                         HasSubstr("robust_prune alpha must be >= 1.0")));
-  }
-
   // PiPNN with prune_config.alpha < 1.0 must fail
   {
     GingerSearcherConfig config;
@@ -477,18 +466,6 @@ TEST_F(GingerSearcherBuilderTest, ValidateAlphaBoundsForMetrics) {
     EXPECT_THAT(GingerSearcherBuilder(config).AddDataset(dataset).Build(),
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          HasSubstr("robust_prune alpha must be >= 1.0")));
-  }
-
-  // PiPNN with both robust_prune_alpha and prune_config must fail
-  {
-    GingerSearcherConfig config;
-    config.set_distance_metric(DOT_PRODUCT);
-    config.mutable_pipnn_config()->set_robust_prune_alpha(1.2f);
-    config.mutable_pipnn_config()->mutable_prune_config()->set_alpha(1.2f);
-    EXPECT_THAT(GingerSearcherBuilder(config).AddDataset(dataset).Build(),
-                StatusIs(absl::StatusCode::kInvalidArgument,
-                         HasSubstr("Cannot specify both robust_prune_alpha and "
-                                   "prune_config")));
   }
 }
 
@@ -1131,6 +1108,120 @@ TEST_F(GingerSearcherBuilderTest,
                HasSubstr("Quantizer TurboSlice dimensionality mismatch")));
 }
 
+TEST_F(GingerSearcherBuilderTest, ValidationFailureQuantizerSeedMismatch) {
+  GingerSearcherConfig config;
+  config.set_distance_metric(SQUARED_L2);
+  config.mutable_vamana_config()->set_max_degree(4);
+  config.mutable_turbo_quant()->set_seed(999);
+
+  auto dataset = CreateDataset({{1.0f, 2.0f}, {3.0f, 4.0f}});
+  // CreateQuantizedDataset uses seed 123.
+  ASSERT_OK_AND_ASSIGN(
+      (auto [quantizer, quantized_dataset]),
+      CreateQuantizedDataset({{1.0f, 2.0f}, {3.0f, 4.0f}}, SQUARED_L2,
+                             /*normalized_datapoints=*/false));
+
+  EXPECT_THAT(GingerSearcherBuilder(config)
+                  .AddDataset(dataset)
+                  .AddQuantizedDataset(quantized_dataset, quantizer)
+                  .Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Quantizer seed mismatch")));
+}
+
+TEST_F(GingerSearcherBuilderTest, ValidationFailureQuantizerNegativeSeed) {
+  GingerSearcherConfig config;
+  config.set_distance_metric(SQUARED_L2);
+  config.mutable_vamana_config()->set_max_degree(4);
+  config.mutable_turbo_quant()->set_seed(-1);
+
+  auto dataset = CreateDataset({{1.0f, 2.0f}, {3.0f, 4.0f}});
+  ASSERT_OK_AND_ASSIGN(
+      (auto [quantizer, quantized_dataset]),
+      CreateQuantizedDataset({{1.0f, 2.0f}, {3.0f, 4.0f}}, SQUARED_L2,
+                             /*normalized_datapoints=*/false));
+
+  EXPECT_THAT(GingerSearcherBuilder(config)
+                  .AddDataset(dataset)
+                  .AddQuantizedDataset(quantized_dataset, quantizer)
+                  .Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       "TurboQuant seed must be non-negative."));
+}
+
+TEST_F(GingerSearcherBuilderTest, ValidationFailureQuantizerExtraBitsMismatch) {
+  GingerSearcherConfig config;
+  config.set_distance_metric(SQUARED_L2);
+  config.mutable_vamana_config()->set_max_degree(4);
+  config.mutable_turbo_quant()->set_extra_bits(4);
+
+  auto dataset = CreateDataset({{1.0f, 2.0f}, {3.0f, 4.0f}});
+  // CreateQuantizedDataset builds a 4-bit (0 extra bits) dataset.
+  ASSERT_OK_AND_ASSIGN(
+      (auto [quantizer, quantized_dataset]),
+      CreateQuantizedDataset({{1.0f, 2.0f}, {3.0f, 4.0f}}, SQUARED_L2,
+                             /*normalized_datapoints=*/false));
+
+  EXPECT_THAT(GingerSearcherBuilder(config)
+                  .AddDataset(dataset)
+                  .AddQuantizedDataset(quantized_dataset, quantizer)
+                  .Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Quantized dataset extra_bits mismatch")));
+}
+
+TEST_F(GingerSearcherBuilderTest, AcceptsMatchingPreQuantizedSeedAndExtraBits) {
+  GingerSearcherConfig config;
+  config.set_distance_metric(SQUARED_L2);
+  config.mutable_vamana_config()->set_max_degree(4);
+  config.mutable_vamana_config()->add_passes()->set_max_beam_width(2);
+  config.mutable_turbo_quant()->set_seed(123);
+  config.mutable_turbo_quant()->set_extra_bits(0);
+
+  auto dataset = CreateDataset({{1.0f, 2.0f}, {3.0f, 4.0f}});
+  ASSERT_OK_AND_ASSIGN(
+      (auto [quantizer, quantized_dataset]),
+      CreateQuantizedDataset({{1.0f, 2.0f}, {3.0f, 4.0f}}, SQUARED_L2,
+                             /*normalized_datapoints=*/false));
+
+  ASSERT_OK_AND_ASSIGN(auto searcher,
+                       GingerSearcherBuilder(config)
+                           .AddDataset(dataset)
+                           .AddQuantizedDataset(quantized_dataset, quantizer)
+                           .Build());
+  EXPECT_EQ(searcher->turbo_quant_extra_bits(), 0);
+
+  // Also verify matching and mismatched extra_bits > 0 on a 4+k pre-quantized
+  // dataset.
+  auto extra_quantizer = std::make_shared<TurboQuantQuantizer>(
+      /*dimensionality=*/2, /*seed=*/123,
+      TurboQuantDistanceMetric::kSquaredL2Distance);
+  ASSERT_OK_AND_ASSIGN(
+      auto extra_dataset_val,
+      TurboQuantDataset::Create(
+          *extra_quantizer, /*num_datapoints=*/2,
+          TurboQuantDatasetOptions{.pad_to_cache_line_size = false,
+                                   .quantization_bits = 8,
+                                   .normalized_datapoints = false}));
+  ASSERT_OK(extra_dataset_val.UpdatePoint(*extra_quantizer, {1.0f, 2.0f}, 0));
+  ASSERT_OK(extra_dataset_val.UpdatePoint(*extra_quantizer, {3.0f, 4.0f}, 1));
+  auto extra_dataset =
+      std::make_shared<TurboQuantDataset>(std::move(extra_dataset_val));
+
+  EXPECT_THAT(GingerSearcherBuilder(config)
+                  .AddQuantizedDataset(extra_dataset, extra_quantizer)
+                  .Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Quantized dataset extra_bits mismatch")));
+
+  config.mutable_turbo_quant()->set_extra_bits(4);
+  ASSERT_OK_AND_ASSIGN(auto extra_searcher,
+                       GingerSearcherBuilder(config)
+                           .AddQuantizedDataset(extra_dataset, extra_quantizer)
+                           .Build());
+  EXPECT_EQ(extra_searcher->turbo_quant_extra_bits(), 4);
+}
+
 TEST_F(GingerSearcherBuilderTest, ValidationFailureQuantizerMetricMismatch) {
   GingerSearcherConfig config;
   config.set_distance_metric(SQUARED_L2);
@@ -1403,7 +1494,7 @@ TEST_F(GingerSearcherBuilderTest, ValidationFailureJlWithoutFloatDataset) {
       GingerSearcherBuilder(config)
           .AddQuantizedDataset(dataset, quantizer)
           .Build(),
-      StatusIs(absl::StatusCode::kFailedPrecondition,
+      StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Building JL dataset requires a float dataset")));
 }
 
@@ -2400,9 +2491,8 @@ TEST_F(GingerSearcherBuilderTest,
   pipnn->set_max_degree(4);
   pipnn->set_max_leaf_size(10);
   pipnn->set_min_leaf_size(2);
-  pipnn->set_pruning_strategy(
-      PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY);
-  pipnn->set_robust_prune_alpha(2.0f);
+  pipnn->mutable_robust_prune_on_the_fly();
+  pipnn->mutable_prune_config()->set_alpha(2.0f);
   pipnn->mutable_leader_selection()->add_fanout_sequence(2);
   config.mutable_turbo_quant()->set_seed(123);
 
@@ -2496,7 +2586,7 @@ TEST_F(
 }
 
 TEST_F(GingerSearcherBuilderTest,
-       VamanaEnablesNormalizedDotProductFromConfigFlagOnQuantizedDataset) {
+       RejectsConfigFlagThatDisagreesWithQuantizedDatasetForIndexBuild) {
   GingerSearcherConfig config;
   config.set_distance_metric(DOT_PRODUCT);
   config.set_normalized_datapoints(true);
@@ -2513,17 +2603,50 @@ TEST_F(GingerSearcherBuilderTest,
                               {1.0f, 0.0f},
                               {1.0f, 0.0f}},
                              DOT_PRODUCT, /*normalized_datapoints=*/false));
+  EXPECT_THAT(GingerSearcherBuilder(config)
+                  .AddQuantizedDataset(dataset, quantizer)
+                  .Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("normalized_datapoints mismatch")));
+
+  // Without an index build, the flags do not have to agree.
+  EXPECT_OK(GingerSearcherBuilder(config)
+                .AddQuantizedDataset(dataset, quantizer)
+                .AddIndex(std::make_unique<const VamanaIndex>(
+                    /*num_nodes=*/6, /*max_degree=*/3))
+                .Build());
+
+  // The reverse mismatch is rejected too.
+  config.set_normalized_datapoints(false);
+  ASSERT_OK_AND_ASSIGN(
+      (auto [normalized_quantizer, normalized_dataset]),
+      CreateQuantizedDataset({{1.0f, 0.0f}, {0.0f, 1.0f}}, DOT_PRODUCT,
+                             /*normalized_datapoints=*/true));
+  EXPECT_THAT(GingerSearcherBuilder(config)
+                  .AddQuantizedDataset(normalized_dataset, normalized_quantizer)
+                  .Build(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("normalized_datapoints mismatch")));
+}
+
+TEST_F(GingerSearcherBuilderTest,
+       InheritsNormalizedDatapointsFromQuantizedDatasetOverAutodetection) {
+  GingerSearcherConfig config;
+  config.set_distance_metric(DOT_PRODUCT);
+  config.mutable_vamana_config()->set_max_degree(3);
+  config.mutable_vamana_config()->add_passes()->set_max_beam_width(6);
+
+  const std::vector<std::vector<float>> unit_vectors = {
+      {1.0f, 0.0f}, {0.0f, 1.0f}, {-1.0f, 0.0f}, {0.0f, -1.0f}};
+  ASSERT_OK_AND_ASSIGN((auto [quantizer, quantized_dataset]),
+                       CreateQuantizedDataset(unit_vectors, DOT_PRODUCT,
+                                              /*normalized_datapoints=*/false));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<GingerSearcher> searcher,
                        GingerSearcherBuilder(config)
-                           .AddQuantizedDataset(dataset, quantizer)
+                           .AddDataset(CreateDataset(unit_vectors))
+                           .AddQuantizedDataset(quantized_dataset, quantizer)
                            .Build());
-
-  const auto& graph =
-      *std::get<std::unique_ptr<const FlatGraph>>(searcher->index());
-  // With config.normalized_datapoints() = true, distance_offset is set to 1.0f,
-  // so zero-distance deduplication caps node 0's degree at max_dupe_candidates
-  // = 2.
-  EXPECT_THAT(graph.Neighbors(0), SizeIs(2));
+  EXPECT_FALSE(searcher->config().normalized_datapoints());
 }
 
 TEST_F(GingerSearcherBuilderTest,
@@ -2669,7 +2792,7 @@ TEST_F(GingerSearcherBuilderTest, PipnnBuildsWithThreeBitPrefixDataset) {
   auto make_pipnn_config = [](DistanceMetric metric) {
     GingerSearcherConfig config;
     config.set_distance_metric(metric);
-    config.mutable_pipnn_config()->set_robust_prune_alpha(1.0f);
+    config.mutable_pipnn_config()->mutable_prune_config()->set_alpha(1.0f);
     config.mutable_pipnn_config()->set_max_degree(4);
     config.mutable_pipnn_config()->set_max_leaf_size(10);
     config.mutable_pipnn_config()->set_min_leaf_size(2);
@@ -2741,7 +2864,7 @@ TEST_F(GingerSearcherBuilderTest, PipnnIgnoresPrebuiltProjectionForIndexBuild) {
   pipnn->set_max_degree(4);
   pipnn->set_max_leaf_size(10);
   pipnn->set_min_leaf_size(2);
-  pipnn->set_robust_prune_alpha(1.0f);
+  pipnn->mutable_prune_config()->set_alpha(1.0f);
   pipnn->mutable_leader_selection()->add_fanout_sequence(2);
 
   constexpr int kNumPoints = 64;

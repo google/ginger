@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -200,26 +199,19 @@ std::vector<absl::Span<const GingerNodeId>> GenerateBatches(
   return batches;
 }
 
-// Sorts the input `span` in-place. Then, groups consecutive elements that are
-// considered equal by `eq_fn`. The `process_group` function is then applied in
-// parallel to each group, passed as an `absl::Span`.
-template <class T, class EqFn, class ProcessGroup>
-void GroupBy(absl::Span<T> span, EqFn&& eq_fn, ProcessGroup&& process_group) {
-  parlay::sort_inplace(span);
-  auto flags = parlay::delayed_seq<bool>(span.size(), [&](size_t i) {
-    return i == 0 || !eq_fn(span[i], span[i - 1]);
-  });
-  parlay::sequence<size_t> offsets = parlay::pack_index(flags);
-
-  parlay::parallel_for(
-      0, offsets.size(),
-      [&](size_t i) {
-        size_t start = offsets[i];
-        size_t end = (i == offsets.size() - 1) ? span.size() : offsets[i + 1];
-        process_group(span.subspan(start, end - start));
-      },
-      1);
-}
+// Graphs whose nodes share storage, so that the neighbors of different nodes
+// cannot be replaced concurrently. They replace the neighbors of many nodes at
+// once instead.
+template <typename Graph>
+concept UpdatesNeighborsInBatches =
+    requires(Graph& graph, absl::Span<const GingerNodeId> node_ids,
+             absl::Span<const std::vector<GingerNodeId>> neighbors) {
+      graph.SetNeighborsBatch(node_ids, neighbors);
+      graph.UpdateNeighborsBatch(node_ids,
+                                 [](size_t, absl::Span<const GingerNodeId>) {
+                                   return std::vector<GingerNodeId>();
+                                 });
+    };
 }  // namespace
 
 namespace internal {
@@ -242,31 +234,49 @@ void InsertBatch(absl::Span<const GingerNodeId> batch, Graph& graph,
       return neighbors;
     };
 
-    auto search_result =
+    BeamSearchResult search_result =
         NavigationBeamSearch(graph, distance_from_source, {kVamanaEntryPoint},
                              config.passes(pass_index).max_beam_width(),
                              /*emit_explored=*/true);
+    std::vector<DistanceAndId>& candidates = search_result.explored;
+    const size_t num_explored = candidates.size();
 
-    auto& result = search_result.explored;
-    const size_t num_search_results = result.size();
+    // In passes after the first, current neighbors can also be among the
+    // explored nodes, so `candidates` may contain duplicate ids. These are
+    // either removed by RobustPrune or explicitly erased below.
     for (GingerNodeId neighbor : graph.Neighbors(node_id)) {
-      result.push_back({0.0f, neighbor});
+      candidates.push_back({0.0f, neighbor});
     }
-    compute_distances(node_id,
-                      absl::MakeSpan(result).subspan(num_search_results));
 
-    // Prune the result using RobustPrune.
+    // The beam search already computed the distances of the explored nodes, so
+    // only compute them for the current neighbors.
+    compute_distances(node_id,
+                      absl::MakeSpan(candidates).subspan(num_explored));
+
+    // Prune the candidates using RobustPrune.
     std::vector<GingerNodeId> neighbors;
     // TODO: note that we could directly fill into
-    // result from RobustPrune, and avoid a copy later in this code
+    // candidates from RobustPrune, and avoid a copy later in this code
     // block.
-    if (result.size() > config.max_degree()) {
+    if (candidates.size() > config.max_degree()) {
       neighbors =
-          RobustPrune(absl::MakeSpan(result), node_id, config.max_degree(),
+          RobustPrune(absl::MakeSpan(candidates), node_id, config.max_degree(),
                       compute_distances, pass.prune_config());
     } else {
-      neighbors.reserve(result.size());
-      for (const auto& neighbor : result) {
+      // Remove duplicate ids.
+      std::sort(candidates.begin(), candidates.end(),
+                [](const DistanceAndId& a, const DistanceAndId& b) {
+                  return a.id < b.id;
+                });
+      candidates.erase(
+          std::unique(candidates.begin(), candidates.end(),
+                      [](const DistanceAndId& a, const DistanceAndId& b) {
+                        return a.id == b.id;
+                      }),
+          candidates.end());
+
+      neighbors.reserve(candidates.size());
+      for (const auto& neighbor : candidates) {
         if (neighbor.id == node_id) continue;
         neighbors.push_back(neighbor.id);
       }
@@ -274,79 +284,108 @@ void InsertBatch(absl::Span<const GingerNodeId> batch, Graph& graph,
     forward_edges[i] = std::move(neighbors);
   });
 
-  // Insert the forward edges for the current batch. Note that we do not
-  // insert them directly when computing them in the previous parallel loop to
-  // ensure a deterministic result. By first computing all forward edges and
-  // then inserting them, all parallel computations within this batch operate
-  // on the same snapshot of the graph.
-  parlay::parallel_for(0, batch.size(), [&](size_t i) {
-    graph.SetNeighbors(batch[i], std::move(forward_edges[i]));
-  });
-
+  // Collect the reverse edges from `forward_edges` rather than from `graph`, so
+  // that compressed graphs do not have to decode the forward edges again.
   parlay::sequence<std::pair<GingerNodeId, GingerNodeId>> reverse_edges =
       parlay::flatten(parlay::delayed_tabulate(batch.size(), [&](size_t i) {
         const GingerNodeId source_id = batch[i];
         return parlay::delayed_map(
-            graph.Neighbors(source_id), [source_id](GingerNodeId neighbor_id) {
+            forward_edges[i], [source_id](GingerNodeId neighbor_id) {
               // Reverse edge direction.
               return std::make_pair(neighbor_id, source_id);
             });
       }));
 
+  // Insert the forward edges for the current batch. Note that we do not
+  // insert them directly when computing them in the previous parallel loop to
+  // ensure a deterministic result. By first computing all forward edges and
+  // then inserting them, all parallel computations within this batch operate
+  // on the same snapshot of the graph.
+  if constexpr (UpdatesNeighborsInBatches<Graph>) {
+    graph.SetNeighborsBatch(batch, forward_edges);
+  } else {
+    parlay::parallel_for(0, batch.size(), [&](size_t i) {
+      graph.SetNeighbors(batch[i], std::move(forward_edges[i]));
+    });
+  }
+
   // Sort the reversed edges, and find the starts of each node's incoming
   // edges. Note that a semisort would suffice, but a fast implementation is
   // not yet available in parlaylib.
+  parlay::sort_inplace(reverse_edges);
+  const parlay::sequence<size_t> starts = parlay::pack_index(
+      parlay::delayed_tabulate(reverse_edges.size(), [&](size_t i) {
+        return i == 0 || reverse_edges[i].first != reverse_edges[i - 1].first;
+      }));
+  const auto node_to_update = [&](size_t i) {
+    return reverse_edges[starts[i]].first;
+  };
 
-  GroupBy(
-      absl::MakeSpan(reverse_edges),
-      [](const std::pair<GingerNodeId, GingerNodeId>& a,
-         const std::pair<GingerNodeId, GingerNodeId>& b) {
-        return a.first == b.first;
-      },
-      [&](absl::Span<std::pair<GingerNodeId, GingerNodeId>> edges) {
-        ABSL_CHECK(!edges.empty());
-        const GingerNodeId node_id_to_update = edges[0].first;
+  // Returns `current_neighbors`, the neighbors of `node_to_update(i)`, merged
+  // with the sources of its incoming edges.
+  const auto updated_neighbors =
+      [&](size_t i, absl::Span<const GingerNodeId> current_neighbors)
+      -> std::vector<GingerNodeId> {
+    const size_t end =
+        i + 1 < starts.size() ? starts[i + 1] : reverse_edges.size();
+    const absl::Span<const std::pair<GingerNodeId, GingerNodeId>> edges =
+        absl::MakeConstSpan(reverse_edges).subspan(starts[i], end - starts[i]);
+    const GingerNodeId node_id_to_update = node_to_update(i);
 
-        // We know that the incoming neighbors don't have duplicates, but they
-        // may overlap with our current neighbors (e.g., in passes after the
-        // first), so we merge and deduplicate next.
-        absl::Span<const GingerNodeId> current_neighbors =
-            graph.Neighbors(node_id_to_update);
-        absl::flat_hash_set<GingerNodeId> current_neighbors_set(
-            current_neighbors.begin(), current_neighbors.end());
+    // We know that the incoming neighbors don't have duplicates, but they
+    // may overlap with our current neighbors (e.g., in passes after the
+    // first), so we merge and deduplicate next.
+    absl::flat_hash_set<GingerNodeId> current_neighbors_set(
+        current_neighbors.begin(), current_neighbors.end());
 
-        std::vector<DistanceAndId> candidates;
-        candidates.reserve(current_neighbors.size() + edges.size());
+    std::vector<DistanceAndId> candidates;
+    candidates.reserve(current_neighbors.size() + edges.size());
 
-        // Add current neighbors as DistanceAndId.
-        for (GingerNodeId neighbor_id : current_neighbors) {
-          candidates.push_back({0.0f, neighbor_id});
-        }
+    // Add current neighbors as DistanceAndId.
+    for (GingerNodeId neighbor_id : current_neighbors) {
+      candidates.push_back({0.0f, neighbor_id});
+    }
 
-        // Add new incoming neighbors, deduplicating.
-        for (const auto& [_, incoming_neighbor_id] : edges) {
-          if (!current_neighbors_set.contains(incoming_neighbor_id)) {
-            candidates.push_back({0.0f, incoming_neighbor_id});
-          }
-        }
+    // Add new incoming neighbors, deduplicating.
+    for (const auto& [_, incoming_neighbor_id] : edges) {
+      if (!current_neighbors_set.contains(incoming_neighbor_id)) {
+        candidates.push_back({0.0f, incoming_neighbor_id});
+      }
+    }
 
-        if (candidates.size() > config.max_degree()) {
-          // Compute distances for all candidates.
-          compute_distances(node_id_to_update, absl::MakeSpan(candidates));
-          std::vector<GingerNodeId> pruned_neighbors = RobustPrune(
-              absl::MakeSpan(candidates), node_id_to_update,
-              config.max_degree(), compute_distances, pass.prune_config());
-          graph.SetNeighbors(node_id_to_update, std::move(pruned_neighbors));
-        } else {
-          // Extract GingerNodeId from DistanceAndId.
-          std::vector<GingerNodeId> final_neighbors;
-          final_neighbors.reserve(candidates.size());
-          for (const auto& dist_id : candidates) {
-            final_neighbors.push_back(dist_id.id);
-          }
-          graph.SetNeighbors(node_id_to_update, std::move(final_neighbors));
-        }
-      });
+    if (candidates.size() > config.max_degree()) {
+      // Compute distances for all candidates.
+      compute_distances(node_id_to_update, absl::MakeSpan(candidates));
+      return RobustPrune(absl::MakeSpan(candidates), node_id_to_update,
+                         config.max_degree(), compute_distances,
+                         pass.prune_config());
+    }
+
+    // Extract GingerNodeId from DistanceAndId.
+    std::vector<GingerNodeId> final_neighbors;
+    final_neighbors.reserve(candidates.size());
+    for (const auto& dist_id : candidates) {
+      final_neighbors.push_back(dist_id.id);
+    }
+    return final_neighbors;
+  };
+
+  if constexpr (UpdatesNeighborsInBatches<Graph>) {
+    // Each block of nodes is read and rewritten by a single task.
+    parlay::sequence<GingerNodeId> node_ids(starts.size());
+    parlay::parallel_for(0, starts.size(),
+                         [&](size_t i) { node_ids[i] = node_to_update(i); });
+    graph.UpdateNeighborsBatch(node_ids, updated_neighbors);
+  } else {
+    parlay::parallel_for(
+        0, starts.size(),
+        [&](size_t i) {
+          const GingerNodeId node_id = node_to_update(i);
+          graph.SetNeighbors(node_id,
+                             updated_neighbors(i, graph.Neighbors(node_id)));
+        },
+        1);
+  }
 }
 
 void InsertBatch(absl::Span<const GingerNodeId> batch, FlatGraph& graph,
@@ -403,7 +442,9 @@ absl::StatusOr<FlatGraph> BuildVamanaIndex(
   auto overall_start_time = absl::Now();
   for (size_t pass_index = 0; pass_index < config.passes_size(); ++pass_index) {
     for (const auto& batch : batches) {
-      if (is_cancelled()) return absl::CancelledError();
+      if (is_cancelled != nullptr && is_cancelled()) {
+        return absl::CancelledError();
+      }
 
       absl::Time batch_start = absl::Now();
       internal::InsertBatch(batch, graph, config, pass_index,

@@ -34,9 +34,6 @@ namespace ginger {
 
 class TurboQuantCodec {
  public:
-  using EncodeQueryResult = ::ginger::EncodeQueryResult;
-  using EncodeDatapointResult = ::ginger::EncodeDatapointResult;
-
   // Constructs a TurboQuant codec for the given dimensionality and random seed.
   //
   // `turboslice_dimensionality > 0` enables TurboSlice, a two-phase scoring
@@ -67,28 +64,34 @@ class TurboQuantCodec {
                       TurboQuantDistanceMetric::kDotProductDistance,
                   size_t turboslice_dimensionality = 0);
 
-  // `coordinates` must have exactly `dimensionality_` entries.
-  // `output_coordinates` must have exactly `num_bytes_per_datapoint()` entries.
-  // The encoded datapoint is stored in output_coordinates,
-  // and the squared norm of the original coordinates, the ratio of the original
-  // norm and the 4 bit quantized norm and the ratio of the original norm and
-  // the 4+k bit quantized norm is returned in the EncodeDatapointResult struct.
-  //
-  // quantization_bits parameter below is the total number of bits per dimension
-  // used for quantization. The extra bits k are stored in
-  // output_extra_precision_data. It defaults to 4 and currently setting it to
-  // 4, 5, 6, 7, 8, 10, or 12 is supported.
-  // Set `has_3bit_prefix` to true when encoding for a dataset that uses
-  // `ScalingStorageMode::kIn3BitPrefix` (i.e., `dataset.has_3bit_prefix()`).
+  // Encodes `coordinates` (which must have `dimensionality_` entries) into
+  // `output_coordinates` (which must have `num_bytes_per_datapoint()` entries),
+  // storing any extra precision bits in `output_extra_precision_data` when
+  // `options.quantization_bits > 4`. Returns the unquantized squared norm and
+  // scaling factors in `EncodeDatapointResult`. See `EncodeDatapointOptions`
+  // for supported bit widths and encoding options.
+  absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
+      absl::Span<const float> coordinates,
+      absl::Span<uint8_t> output_coordinates,
+      absl::Span<uint8_t> output_extra_precision_data,
+      const EncodeDatapointOptions& options) const {
+    return ginger::internal::EncodeDatapointStructured(
+        coordinates, output_coordinates, output_extra_precision_data,
+        dimensionality_, num_bytes_per_datapoint_, turboslice_dimensionality_,
+        rotation_, options);
+  }
+
+  // Convenience overload forwarding to the `EncodeDatapointOptions` overload
+  // above with `uniform_inner_grid = false`.
   absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
       absl::Span<const float> coordinates,
       absl::Span<uint8_t> output_coordinates, int quantization_bits = 4,
       absl::Span<uint8_t> output_extra_precision_data = {},
       bool has_3bit_prefix = false) const {
-    return ginger::internal::EncodeDatapointStructured(
-        coordinates, output_coordinates, quantization_bits,
-        output_extra_precision_data, dimensionality_, num_bytes_per_datapoint_,
-        turboslice_dimensionality_, rotation_, has_3bit_prefix);
+    return EncodeDatapointStructured(
+        coordinates, output_coordinates, output_extra_precision_data,
+        EncodeDatapointOptions{.quantization_bits = quantization_bits,
+                               .has_3bit_prefix = has_3bit_prefix});
   }
 
   // Prepares the query vector for scoring. Rotates and scales the vector, and
@@ -131,11 +134,11 @@ class TurboQuantCodec {
         turboslice_bytes_per_datapoint_, rotation_);
   }
 
-  // Encodes a quantized datapoint as a query vector.
+  // Encodes a quantized datapoint as a query vector and returns its byte sum.
   // This is useful to implement symmetric scoring (base against base point)
   // using asymmetric scoring. Notably, this is as efficient as a custom
   // implementation. `encoded_query` must have length `num_bytes_per_query()`.
-  absl::Status EncodeQuantizedDataPointAsQuery(
+  absl::StatusOr<int32_t> EncodeQuantizedDataPointAsQuery(
       absl::Span<const uint8_t> quantized_point,
       absl::Span<int8_t> encoded_query, bool has_3bit_prefix) const {
     return ginger::internal::EncodeQuantizedDataPointAsQuery(
@@ -199,7 +202,10 @@ class TurboQuantCodec {
 // Convenience method intended for encoding one datapoint at a time in
 // streams. Allocates the output buffer internally and returns an owning
 // TurboQuantBasePoint.
-// `quantization_bits` can be in {4, 5, 6, 7, 8, 10, 12}.
+absl::StatusOr<TurboQuantBasePoint> EncodeDatapoint(
+    const TurboQuantCodec& turboquant, absl::Span<const float> coordinates,
+    const EncodeDatapointOptions& options);
+
 absl::StatusOr<TurboQuantBasePoint> EncodeDatapoint(
     const TurboQuantCodec& turboquant, absl::Span<const float> coordinates,
     int quantization_bits, bool has_3bit_prefix);

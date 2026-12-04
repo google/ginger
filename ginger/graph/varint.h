@@ -72,6 +72,23 @@ class VarintEngine {
     }
   }
 
+  static constexpr int EncodedLength(uint8_t first_byte) {
+    if (first_byte < 128) return 1;
+    if (first_byte < 192) return 2;
+    if (first_byte < 224) return 3;
+    if (first_byte < 240) return 4;
+    return 5;
+  }
+
+  static const char* Parse32WithLimit(const char* p, const char* limit,
+                                      uint32_t* val) {
+    if (p >= limit) return nullptr;
+    const int length =
+        EncodedLength(static_cast<uint8_t>(*p));
+    if (limit - p < length) return nullptr;
+    return Parse32(p, val);
+  }
+
   static const char* Parse32(const char* p, uint32_t* val) {
     const uint8_t* const ptr = reinterpret_cast<const uint8_t*>(p);
     const uint32_t code = ptr[0];

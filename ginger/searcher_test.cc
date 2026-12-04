@@ -14,7 +14,6 @@
 
 #include "ginger/searcher.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -46,7 +45,6 @@
 #include "ginger/turboquant/types/distance_metric.h"
 #include "ginger/types.h"
 #include "ginger/vamana/config.pb.h"
-#include "ginger/internal/scheduler_reference_stub.h"
 
 namespace ginger {
 namespace {
@@ -159,7 +157,6 @@ absl::StatusOr<QuantizedDatasetFixture> CreateQuantizedDataset(
         TurboQuantDatasetOptions{
             .pad_to_cache_line_size = false,
             .quantization_bits = quantization_bits,
-            .store_query_byte_sums = false,
             .normalized_datapoints = normalized_datapoints,
             .scaling_storage_mode = ScalingStorageMode::kSeparateArray});
   } else {
@@ -168,7 +165,6 @@ absl::StatusOr<QuantizedDatasetFixture> CreateQuantizedDataset(
         TurboQuantDatasetOptions{
             .pad_to_cache_line_size = false,
             .quantization_bits = 4,
-            .store_query_byte_sums = false,
             .normalized_datapoints = normalized_datapoints,
             .scaling_storage_mode = ScalingStorageMode::kSeparateArray});
   }
@@ -476,7 +472,6 @@ TEST(GingerSearcherTest, FloatSearchExtraBitsRerankingSquaredL2) {
 // full-dimensional rerank dataset (used with PCA) clamps the squared L2
 // distances like TurboQuant search does.
 TEST(GingerSearcherTest, FloatSearchExtraBitsRerankingWithPcaSquaredL2) {
-  ginger::internal::ParallelSchedulerReference scheduler{4};
   constexpr int kNumPoints = 32;
   constexpr int kDim = 16;
   auto dataset = CreateGaussianDataset(kNumPoints, kDim, /*seed=*/42);
@@ -582,6 +577,7 @@ TEST(GingerSearcherTest, DefaultSearchOptions) {
 
   ASSERT_OK_AND_ASSIGN(auto float_searcher,
                        GingerSearcher::Create(config, dataset));
+  EXPECT_EQ(float_searcher->turbo_quant_extra_bits(), 0);
   SearchOptions options = float_searcher->DefaultSearchOptions(
       /*num_neighbors=*/3, /*beam_size=*/20);
   EXPECT_EQ(options.num_neighbors(), 3);
@@ -598,6 +594,7 @@ TEST(GingerSearcherTest, DefaultSearchOptions) {
           .AddDataset(dataset)
           .AddQuantizedDataset(fixture.quantized_dataset, fixture.quantizer)
           .Build());
+  EXPECT_EQ(tq_searcher->turbo_quant_extra_bits(), 0);
   options = tq_searcher->DefaultSearchOptions(3, 20);
   EXPECT_EQ(options.search_space(), SEARCH_SPACE_TURBO_QUANT);
   EXPECT_EQ(options.reranking_strategy(), RERANKING_STRATEGY_FLOAT);
@@ -614,6 +611,7 @@ TEST(GingerSearcherTest, DefaultSearchOptions) {
           .AddQuantizedDataset(extra_bits_fixture.quantized_dataset,
                                extra_bits_fixture.quantizer)
           .Build());
+  EXPECT_EQ(extra_bits_searcher->turbo_quant_extra_bits(), 2);
   options = extra_bits_searcher->DefaultSearchOptions(3, 20);
   EXPECT_EQ(options.search_space(), SEARCH_SPACE_TURBO_QUANT);
   EXPECT_EQ(options.reranking_strategy(),
@@ -622,6 +620,19 @@ TEST(GingerSearcherTest, DefaultSearchOptions) {
   EXPECT_THAT(extra_bits_searcher->FindNeighbors(
                   std::as_const(*dataset).get<float>(0), options),
               IsOkAndHolds(SizeIs(3)));
+}
+
+TEST(GingerSearcherTest, TurboQuantExtraBitsWithPcaRerankDataset) {
+  auto dataset = CreateGaussianDataset(/*num_points=*/32,
+                                       /*dimensionality=*/16, /*seed=*/42);
+  GingerSearcherConfig config = CreateSearcherConfig(DOT_PRODUCT);
+  config.mutable_turbo_quant()->set_seed(123);
+  config.mutable_turbo_quant()->set_extra_bits(4);
+  config.mutable_pca()->set_dimension(8);
+  ASSERT_OK_AND_ASSIGN(
+      auto pca_searcher,
+      GingerSearcherBuilder(config).AddDataset(dataset).Build());
+  EXPECT_EQ(pca_searcher->turbo_quant_extra_bits(), 4);
 }
 
 // Verifies that extra bits reranking fails gracefully when the quantized
@@ -741,7 +752,6 @@ TEST(GingerSearcherTest,
 // Verifies that `FindNeighbors` correctly projects the query when PCA is
 // enabled and returns valid results in TurboQuant search space.
 TEST(GingerSearcherTest, FindNeighborsWithPcaAndTurboQuant) {
-  ginger::internal::ParallelSchedulerReference scheduler{4};
 
   std::shared_ptr<SpanDataset> dataset = std::make_shared<SpanDataset>(4, 4);
   std::vector<float> p0 = {1.0f, 0.0f, 0.0f, 0.0f};
@@ -777,7 +787,6 @@ TEST(GingerSearcherTest, FindNeighborsWithPcaAndTurboQuant) {
 
 // Verifies that search works when using TurboQuant quantized PCA projection.
 TEST(GingerSearcherTest, SearchWithTurboQuantPca) {
-  ginger::internal::ParallelSchedulerReference scheduler{4};
 
   std::shared_ptr<SpanDataset> dataset = std::make_shared<SpanDataset>(4, 4);
   std::vector<float> p0 = {1.0f, 0.0f, 0.0f, 0.0f};
@@ -814,7 +823,6 @@ TEST(GingerSearcherTest, SearchWithTurboQuantPca) {
 
 // Verifies that pre-quantized queries fail when PCA is enabled.
 TEST(GingerSearcherTest, PreQuantizedQueryFailsWithPca) {
-  ginger::internal::ParallelSchedulerReference scheduler{4};
 
   std::shared_ptr<SpanDataset> dataset = std::make_shared<SpanDataset>(4, 4);
   std::vector<float> p0 = {1.0f, 0.0f, 0.0f, 0.0f};

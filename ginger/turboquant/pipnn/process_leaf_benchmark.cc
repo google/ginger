@@ -94,7 +94,6 @@ const SharedData* GetSharedData(size_t dimensionality, size_t num_points) {
       TurboQuantDatasetOptions{
           .pad_to_cache_line_size = false,
           .quantization_bits = 4,
-          .store_query_byte_sums = false,
           .normalized_datapoints = false,
           .scaling_storage_mode = ScalingStorageMode::kSeparateArray});
   ABSL_CHECK_OK(bp);

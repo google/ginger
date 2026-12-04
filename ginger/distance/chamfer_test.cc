@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <utility>
@@ -26,6 +27,7 @@
 #include "absl/types/span.h"
 #include "ginger/dataset.h"
 #include "ginger/types.h"
+#include "hwy/targets.h"
 
 namespace ginger {
 namespace {
@@ -103,11 +105,30 @@ void CheckChamfer(const ChamferDataset& dataset, absl::Span<const float> query,
                   absl::Span<const std::vector<float>> docs,
                   absl::Span<DistanceAndId> neighbors) {
   dataset.ChamferDistance(query, neighbors);
-  for (const auto& nbr : neighbors) {
-    EXPECT_NEAR(nbr.distance,
-                ReferenceChamfer(query, docs[nbr.id], dataset.dimensionality()),
-                1e-4f)
-        << "doc_id=" << nbr.id;
+
+  std::vector<GingerNodeId> doc_ids(neighbors.size());
+  for (size_t i = 0; i < neighbors.size(); ++i) {
+    doc_ids[i] = neighbors[i].id;
+  }
+  std::vector<float> bidi_q2d(neighbors.size(), -999.0f);
+  std::vector<float> bidi_d2q(neighbors.size(), -999.0f);
+  std::vector<float> q2d_only(neighbors.size(), -999.0f);
+  std::vector<float> d2q_only(neighbors.size(), -999.0f);
+  dataset.ChamferDistance(query, doc_ids, absl::MakeSpan(bidi_q2d),
+                          absl::MakeSpan(bidi_d2q));
+  dataset.ChamferDistance(query, doc_ids, absl::MakeSpan(q2d_only), {});
+  dataset.ChamferDistance(query, doc_ids, {}, absl::MakeSpan(d2q_only));
+
+  const size_t dim = dataset.dimensionality();
+  for (size_t i = 0; i < neighbors.size(); ++i) {
+    const GingerNodeId id = neighbors[i].id;
+    EXPECT_FLOAT_EQ(neighbors[i].distance, q2d_only[i]) << "i=" << i;
+    EXPECT_FLOAT_EQ(q2d_only[i], bidi_q2d[i]) << "i=" << i;
+    EXPECT_FLOAT_EQ(d2q_only[i], bidi_d2q[i]) << "i=" << i;
+    EXPECT_NEAR(bidi_q2d[i], ReferenceChamfer(query, docs[id], dim), 1e-4f)
+        << "doc_id=" << id;
+    EXPECT_NEAR(bidi_d2q[i], ReferenceChamfer(docs[id], query, dim), 1e-4f)
+        << "doc_id=" << id;
   }
 }
 
@@ -393,6 +414,115 @@ TEST(ChamferDistanceTest, DuplicateNeighborIds) {
               << "Mismatch between index " << i << " and " << i - 1
               << " for doc id " << nbrs[i].id;
         }
+      }
+    }
+  }
+}
+
+TEST(ChamferDistanceTest, DirectionalEdgeCasesAndLargeBatches) {
+  constexpr size_t kDim = 16;
+
+  // Empty spans, empty doc_ids, empty query, zero dimensionality, and size
+  // checks.
+  const std::vector<std::vector<float>> basic_docs = {
+      GenFloats(8 * kDim, 7), {}, GenFloats(3 * kDim, 5)};
+  auto basic_ds = MakeDataset(kDim, basic_docs);
+  const std::vector<float> valid_q = GenFloats(5 * kDim, 11);
+  const GingerNodeId kIds[3] = {0, 1, 2};
+
+  basic_ds.ChamferDistance(valid_q, absl::Span<const GingerNodeId>(), {}, {});
+  basic_ds.ChamferDistance(valid_q, kIds, {}, {});
+
+  float q2d_buf[3] = {9.0f, 9.0f, 9.0f};
+  float d2q_buf[3] = {9.0f, 9.0f, 9.0f};
+  basic_ds.ChamferDistance({}, kIds, q2d_buf, d2q_buf);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_FLOAT_EQ(q2d_buf[i], 0.0f);
+    EXPECT_FLOAT_EQ(d2q_buf[i], 0.0f);
+  }
+
+  ChamferDataset zero_dim_ds(0, {0, 2});
+  const GingerNodeId kDoc0[1] = {0};
+  float zero_q2d[1] = {7.0f};
+  float zero_d2q[1] = {7.0f};
+  zero_dim_ds.ChamferDistance({1.0f, 2.0f}, kDoc0, zero_q2d, zero_d2q);
+  EXPECT_FLOAT_EQ(zero_q2d[0], 0.0f);
+  EXPECT_FLOAT_EQ(zero_d2q[0], 0.0f);
+
+  float wrong_size[2] = {};
+  EXPECT_DEATH(basic_ds.ChamferDistance(valid_q, kIds, wrong_size, {}), "");
+  EXPECT_DEATH(basic_ds.ChamferDistance(valid_q, kIds, {}, wrong_size), "");
+
+  // Distinct per-doc-token best query in row-major and remainder paths,
+  // exercising all 4-doc tile and 0..3 remainder lanes of ScoreTileRowMajor4.
+  for (size_t nd : {size_t{1}, size_t{3}, size_t{4}, size_t{5}, size_t{7},
+                    size_t{13}, size_t{23}, size_t{31}}) {
+    std::vector<float> doc(nd * kDim, 0.0f);
+    for (size_t d = 0; d < nd; ++d) {
+      doc[d * kDim + (d % 5)] = static_cast<float>(d + 1);
+    }
+    std::vector<float> query(5 * kDim, -1.0f);
+    for (size_t q = 0; q < 5; ++q) {
+      query[q * kDim + q] = 2.0f + 0.5f * static_cast<float>(q);
+    }
+    CheckChamfer(kDim, query, {doc});
+  }
+
+  // Strictly negative dot products across query-tile and doc-block boundaries
+  // for both q2d and d2q.
+  for (size_t dim : {size_t{7}, size_t{16}, size_t{25}}) {
+    const std::vector<size_t> neg_sizes = {1,  4,  7,  8,  13, 16,
+                                           19, 24, 29, 32, 35};
+    std::vector<std::vector<float>> neg_docs;
+    neg_docs.reserve(neg_sizes.size());
+    for (size_t nd : neg_sizes) {
+      std::vector<float> doc(nd * dim);
+      for (size_t d = 0; d < nd; ++d) {
+        std::fill_n(doc.data() + d * dim, dim,
+                    -1.0f - 0.1f * static_cast<float>(d % 5));
+      }
+      neg_docs.push_back(std::move(doc));
+    }
+    auto neg_ds = MakeDataset(dim, neg_docs);
+    for (size_t nq : {size_t{1}, size_t{3}, size_t{4}, size_t{5}, size_t{17}}) {
+      std::vector<float> pos_q(nq * dim);
+      for (size_t q = 0; q < nq; ++q) {
+        std::fill_n(pos_q.data() + q * dim, dim,
+                    1.0f + 0.2f * static_cast<float>(q % 4));
+      }
+      CheckChamfer(neg_ds, pos_q, neg_docs);
+    }
+  }
+
+  // Large batch (> 256 docs) mixing empty, small, micro-block, full-block, and
+  // remainder docs with both small and large query token counts.
+  constexpr size_t kNumDocs = 530;
+  std::vector<size_t> mixed_sizes(kNumDocs);
+  for (size_t i = 0; i < kNumDocs; ++i) {
+    mixed_sizes[i] = (i % 29 == 0) ? 0 : (1 + (i * 7) % 37);
+  }
+  auto mixed_docs = MakeDocs(kDim, mixed_sizes);
+  auto mixed_ds = MakeDataset(kDim, mixed_docs);
+  for (size_t nq : {size_t{3}, size_t{16}, size_t{19}, size_t{65}}) {
+    CheckChamfer(mixed_ds, GenFloats(nq * kDim, 13), mixed_docs);
+  }
+}
+
+TEST(ChamferDistanceTest, AllSupportedSimdTargets) {
+  struct ResetTargets {
+    ~ResetTargets() { hwy::SetSupportedTargetsForTest(0); }
+  } reset;
+
+  const std::vector<size_t> doc_sizes = {0,  1,  4,  7,  8,  11, 15,
+                                         16, 19, 24, 29, 32, 35};
+  for (int64_t target : hwy::SupportedAndGeneratedTargets()) {
+    hwy::SetSupportedTargetsForTest(target);
+    SCOPED_TRACE(hwy::TargetName(target));
+    for (size_t dim : {size_t{7}, size_t{16}, size_t{32}}) {
+      auto docs = MakeDocs(dim, doc_sizes);
+      auto dataset = MakeDataset(dim, docs);
+      for (size_t nq : {size_t{1}, size_t{4}, size_t{5}, size_t{19}}) {
+        CheckChamfer(dataset, GenFloats(nq * dim, 9), docs);
       }
     }
   }

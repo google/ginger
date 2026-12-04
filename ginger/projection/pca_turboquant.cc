@@ -49,6 +49,7 @@
 
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
@@ -380,11 +381,7 @@ absl::StatusOr<std::unique_ptr<TurboQuantPcaProjection>>
 TurboQuantPcaProjection::Create(const Eigen::MatrixXf& projection_matrix) {
   const int32_t output_dim = projection_matrix.rows();
   const int32_t input_dim = projection_matrix.cols();
-
-  if (output_dim == 0 || input_dim == 0) {
-    return absl::InvalidArgumentError(
-        "Projection matrix dimensions must be strictly positive.");
-  }
+  ABSL_RETURN_IF_ERROR(ValidateMatrixDimensions(input_dim, output_dim));
 
   const size_t padded_input_dim = hwy::RoundUpTo(input_dim, 128);
   const size_t padded_output_dim = hwy::RoundUpTo(output_dim, 8);
@@ -442,18 +439,7 @@ TurboQuantPcaProjection::TurboQuantPcaProjection(
 
 absl::Status TurboQuantPcaProjection::Project(absl::Span<const float> query,
                                               absl::Span<float> output) const {
-  if (query.size() != static_cast<size_t>(input_dim())) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Query dimensionality (%d) does not match PCA input "
-                        "dimensionality (%d).",
-                        query.size(), input_dim()));
-  }
-  if (output.size() != output_dim()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Output dimensionality (%d) does not match PCA output "
-                        "dimensionality (%d).",
-                        output.size(), output_dim()));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateProjectArgs(query, output));
 
   const size_t padded_input_dim = hwy::RoundUpTo(input_dim(), 128);
   const size_t num_packed_bytes = padded_input_dim / 2;

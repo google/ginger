@@ -118,9 +118,11 @@ message GingerSearcherConfig {
   // When using DOT_PRODUCT, this shifts build-time distances to non-negative
   // Squared L2 space (1 - dot(x, y)) during index construction and RobustPrune.
   //
-  // When left unset, GingerSearcherBuilder autodetects unit-normalized float
-  // datasets (or inherits this from a pre-quantized dataset) and sets this to
-  // true. Setting this field explicitly disables autodetection.
+  // When left unset, GingerSearcherBuilder takes this from a pre-quantized
+  // dataset if one is attached, and otherwise autodetects unit-normalized float
+  // datasets and sets this to true. Setting this field explicitly disables
+  // autodetection. When an index is built from a pre-quantized dataset, an
+  // explicit value must match the dataset's `normalized_datapoints`.
   bool normalized_datapoints = 9;
 
   // Optional. Configuration for JL candidate filtering. When provided, the

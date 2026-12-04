@@ -23,6 +23,8 @@ cc_library(
     hdrs = ["fast_visited_table.h"],
     deps = [
         "//ginger:types",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:prefetch",
         "@abseil-cpp//absl/log:absl_check",
         "@abseil-cpp//absl/types:span",
         "@highway//:hwy",

@@ -24,10 +24,12 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "ginger/internal/validation.h"
 #include "ginger/turboquant/codec/codec.h"
 #include "ginger/turboquant/layout/dataset_soa.h"
 #include "ginger/turboquant/many_to_many/index_subset.h"
 #include "ginger/turboquant/query/query.h"
+#include "hwy/aligned_allocator.h"
 
 #undef HWY_TARGET_INCLUDE
 
@@ -44,7 +46,6 @@ HWY_BEFORE_NAMESPACE();
 
 namespace ginger {
 
-
 namespace HWY_NAMESPACE {
 namespace {
 
@@ -53,12 +54,9 @@ using ::ginger::HWY_NAMESPACE::DecodedQueryStride;
 using ::ginger::HWY_NAMESPACE::DecodeQueriesAndMetadata;
 
 absl::StatusOr<TurboQuantPointCloudQuery> CreateImpl(
-    const TurboQuantCodec& codec, absl::Span<const float> raw_query) {
+    const TurboQuantCodec& codec, absl::Span<const float> raw_query,
+    std::vector<float> weights, std::vector<float> match_weights) {
   const size_t dim = codec.dimensionality();
-  if (dim == 0 || raw_query.size() % dim != 0) {
-    return absl::InvalidArgumentError(
-        "Raw query size must be a multiple of dimensionality.");
-  }
   const size_t num_tokens = raw_query.size() / dim;
   if (num_tokens == 0) return TurboQuantPointCloudQuery();
 
@@ -92,11 +90,13 @@ absl::StatusOr<TurboQuantPointCloudQuery> CreateImpl(
   }
   return TurboQuantPointCloudQuery(
       std::move(decoded_data), std::move(byte_sums),
-      std::move(norm_scaling_factors), num_tokens, decoded_dim);
+      std::move(norm_scaling_factors), num_tokens, decoded_dim,
+      std::move(weights), std::move(match_weights));
 }
 
 absl::StatusOr<TurboQuantPointCloudQuery> CreateFromQuantizedDatasetImpl(
-    const TurboQuantDatasetSoA& dataset, IndexSubset query_subset) {
+    const TurboQuantDatasetSoA& dataset, IndexSubset query_subset,
+    std::vector<float> weights, std::vector<float> match_weights) {
   const size_t num_tokens = query_subset.size();
   if (num_tokens == 0) return TurboQuantPointCloudQuery();
 
@@ -111,7 +111,8 @@ absl::StatusOr<TurboQuantPointCloudQuery> CreateFromQuantizedDatasetImpl(
                            /*sqr_norms=*/{});
   return TurboQuantPointCloudQuery(
       std::move(decoded_data), std::move(byte_sums),
-      std::move(norm_scaling_factors), num_tokens, decoded_dim);
+      std::move(norm_scaling_factors), num_tokens, decoded_dim,
+      std::move(weights), std::move(match_weights));
 }
 
 }  // namespace
@@ -120,20 +121,45 @@ absl::StatusOr<TurboQuantPointCloudQuery> CreateFromQuantizedDatasetImpl(
 HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
+namespace {
+
+absl::StatusOr<std::vector<float>> ValidateAndCopyWeights(
+    absl::Span<const float> weights, size_t num_tokens) {
+  ABSL_RETURN_IF_ERROR(internal::ValidateWeights(weights, num_tokens));
+  return std::vector<float>(weights.begin(), weights.end());
+}
+
+}  // namespace
+
 HWY_EXPORT(CreateImpl);
 HWY_EXPORT(CreateFromQuantizedDatasetImpl);
 
 absl::StatusOr<TurboQuantPointCloudQuery> TurboQuantPointCloudQuery::Create(
-    const ginger::TurboQuantCodec& codec, absl::Span<const float> raw_query) {
-  return HWY_DYNAMIC_DISPATCH(CreateImpl)(codec, raw_query);
+    const ginger::TurboQuantCodec& codec, absl::Span<const float> raw_query,
+    absl::Span<const float> weights, absl::Span<const float> match_weights) {
+  ABSL_ASSIGN_OR_RETURN(
+      const size_t num_tokens,
+      internal::ValidateFlatTokens(raw_query, codec.dimensionality()));
+  ABSL_ASSIGN_OR_RETURN(std::vector<float> src_w,
+                        ValidateAndCopyWeights(weights, num_tokens));
+  ABSL_ASSIGN_OR_RETURN(std::vector<float> match_w,
+                        ValidateAndCopyWeights(match_weights, num_tokens));
+  return HWY_DYNAMIC_DISPATCH(CreateImpl)(codec, raw_query, std::move(src_w),
+                                          std::move(match_w));
 }
 
 absl::StatusOr<TurboQuantPointCloudQuery>
 TurboQuantPointCloudQuery::CreateFromQuantizedDataset(
     const ginger::TurboQuantDatasetSoA& dataset,
-    ginger::IndexSubset query_subset) {
-  return HWY_DYNAMIC_DISPATCH(CreateFromQuantizedDatasetImpl)(dataset,
-                                                              query_subset);
+    ginger::IndexSubset query_subset, absl::Span<const float> weights,
+    absl::Span<const float> match_weights) {
+  ABSL_ASSIGN_OR_RETURN(std::vector<float> src_w,
+                        ValidateAndCopyWeights(weights, query_subset.size()));
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<float> match_w,
+      ValidateAndCopyWeights(match_weights, query_subset.size()));
+  return HWY_DYNAMIC_DISPATCH(CreateFromQuantizedDatasetImpl)(
+      dataset, query_subset, std::move(src_w), std::move(match_w));
 }
 #endif  // HWY_ONCE
 

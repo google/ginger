@@ -167,11 +167,6 @@ absl::StatusOr<std::unique_ptr<JlDataset>> JlDataset::Create(
     return absl::InvalidArgumentError(
         "JL dataset only supports float datasets.");
   }
-  if (dataset.point_size_in_bytes() % sizeof(float) != 0) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Dataset point size in bytes (", dataset.point_size_in_bytes(),
-        ") is not a multiple of sizeof(float)"));
-  }
   const int32_t source_dim = static_cast<int32_t>(dataset.dimensionality());
 
   ABSL_ASSIGN_OR_RETURN(

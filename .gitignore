@@ -5,3 +5,6 @@
 MODULE.bazel.lock
 CMakeUserPresets.json
 compile_commands.json
+/dist/
+__pycache__/
+*.egg-info/

@@ -37,6 +37,7 @@ cc_library(
     hdrs = ["structured_random_matrix.h"],
     deps = [
         "//ginger/turboquant/rotation:walsh_hadamard",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/log:absl_check",
         "@abseil-cpp//absl/types:span",
         "@eigen",
@@ -128,7 +129,9 @@ cc_library(
         "//ginger:dataset",
         "//ginger:types",
         "//ginger/distance",
+        "//ginger/internal:parallel_for_with_status",
         "//ginger/internal:scheduler_reference_stub",
+        "//ginger/turboquant/codebooks",
         "//ginger/turboquant/codec",
         "//ginger/turboquant/layout:dataset_soa",  # buildcleaner: keep
         "//ginger/turboquant/layout:dataset_soa_hdr",
@@ -139,6 +142,8 @@ cc_library(
         "//ginger/turboquant/types:distance_metric",
         "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/base",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/log:absl_check",
         "@abseil-cpp//absl/log:absl_log",
         "@abseil-cpp//absl/status",
@@ -165,7 +170,9 @@ cc_library(
         "//ginger:types",
         "//ginger/graph:flat_graph",
         "//ginger/internal:parallel_for_with_status",
+        "//ginger/internal:per_worker",
         "//ginger/internal:scheduler_reference_stub",
+        "//ginger/internal:validation",
         "//ginger/search:search_functors",
         "//ginger/turboquant/codec",
         "//ginger/turboquant/layout:dataset_soa",  # buildcleaner: keep
@@ -181,9 +188,9 @@ cc_library(
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:string_view",
-        "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
         "@abseil-cpp//absl/types:span",
+        "@highway//hwy/contrib/sort:vqsort",
         "@parlaylib//:parallel",
         "@parlaylib//:primitives",
         "@parlaylib//:sequence",
@@ -232,6 +239,7 @@ cc_test(
         "//ginger/turboquant/codec",
         "//ginger/turboquant/layout:dataset_soa",  # buildcleaner: keep
         "//ginger/turboquant/layout:dataset_soa_hdr",
+        "//ginger/turboquant/layout:norm_storage",
         "//ginger/turboquant/types:distance_metric",
         "@abseil-cpp//absl/log:absl_check",
         "@abseil-cpp//absl/status",
@@ -257,6 +265,7 @@ cc_test(
         "//ginger/turboquant/codec",
         "//ginger/turboquant/layout:dataset_soa",  # buildcleaner: keep
         "//ginger/turboquant/layout:dataset_soa_hdr",
+        "//ginger/turboquant/layout:norm_storage",
         "//ginger/turboquant/types:distance_metric",
         "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/container:flat_hash_set",

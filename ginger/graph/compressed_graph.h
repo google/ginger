@@ -26,6 +26,9 @@
 #include "absl/base/optimization.h"
 #include "absl/base/prefetch.h"
 #include "absl/log/absl_check.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "ginger/graph/compressed_offsets.h"
 #include "ginger/graph/compression/adaptive_gap_codec.h"
@@ -225,6 +228,104 @@ class CompressedCSRGraph {
     DecodeGaps(decoder, output_buffer);
   }
 
+  // Validates the encoded neighborhood of `node_id` without risking out-of-
+  // bounds reads or unchecked allocations, verifying that the stream is well-
+  // formed and every decoded neighbor ID lies in `[0, NumNodes())`. Returns
+  // the decoded degree on success.
+  absl::StatusOr<GingerNodeId> ValidateNode(GingerNodeId node_id) const {
+    const GingerNodeId num_nodes = NumNodes();
+    if (node_id < 0 || node_id >= num_nodes) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Node ID ", node_id, " out of range [0, ", num_nodes, ")."));
+    }
+    VariableLengthDecoder decoder = GetDecoder(node_id);
+    GingerNodeId raw_degree = 0;
+    if (!decoder.NextChecked(&raw_degree)) {
+      return absl::DataLossError(absl::StrCat(
+          "Node ", node_id,
+          ": truncated or invalid compressed neighbor degree."));
+    }
+    GingerNodeId degree = raw_degree;
+    bool has_intervals = false;
+    if constexpr (kUseIntervalEncoding) {
+      degree = raw_degree >> 1;
+      has_intervals = (raw_degree & 1) != 0;
+    }
+    if (degree < 0 || degree > num_nodes) {
+      return absl::DataLossError(absl::StrCat(
+          "Node ", node_id, ": compressed neighbor degree ", degree,
+          " out of range [0, ", num_nodes, "]."));
+    }
+
+    int64_t total_interval_length = 0;
+    if constexpr (kUseIntervalEncoding) {
+      if (has_intervals) {
+        GingerNodeId num_intervals = 0;
+        if (!decoder.NextChecked(&num_intervals) || num_intervals < 0 ||
+            num_intervals > degree) {
+          return absl::DataLossError(absl::StrCat(
+              "Node ", node_id, ": invalid compressed interval count ",
+              num_intervals, " for degree ", degree, "."));
+        }
+        uint64_t prev_right_extreme = 0;
+        for (GingerNodeId i = 0; i < num_intervals; ++i) {
+          GingerNodeId delta_left = 0;
+          GingerNodeId delta_length = 0;
+          if (!decoder.NextChecked(&delta_left) ||
+              !decoder.NextChecked(&delta_length)) {
+            return absl::DataLossError(absl::StrCat(
+                "Node ", node_id, ": truncated compressed interval entry."));
+          }
+          const uint64_t left =
+              prev_right_extreme + static_cast<uint64_t>(delta_left);
+          const uint64_t length =
+              static_cast<uint64_t>(delta_length) + kIntervalThreshold;
+          if (length > static_cast<uint64_t>(degree - total_interval_length)) {
+            return absl::DataLossError(absl::StrCat(
+                "Node ", node_id,
+                ": compressed interval lengths exceed degree ", degree, "."));
+          }
+          const uint64_t right_extreme = left + (length - 1);
+          if (right_extreme >= static_cast<uint64_t>(num_nodes)) {
+            return absl::DataLossError(absl::StrCat(
+                "Node ", node_id, ": compressed interval neighbor ID ",
+                right_extreme, " out of range [0, ", num_nodes, ")."));
+          }
+          prev_right_extreme = right_extreme;
+          total_interval_length += static_cast<int64_t>(length);
+        }
+      }
+    }
+
+    const size_t remaining_gaps =
+        static_cast<size_t>(degree - total_interval_length);
+    if constexpr (kUseBatchGapDecoding) {
+      absl::Status status = BatchGapDecoder::ValidateGaps(
+          decoder.Remaining(), remaining_gaps, num_nodes);
+      if (!status.ok()) {
+        return absl::DataLossError(
+            absl::StrCat("Node ", node_id, ": ", status.message()));
+      }
+      return degree;
+    } else {
+      uint64_t running_id = 0;
+      for (size_t i = 0; i < remaining_gaps; ++i) {
+        GingerNodeId gap = 0;
+        if (!decoder.NextChecked(&gap)) {
+          return absl::DataLossError(absl::StrCat(
+              "Node ", node_id, ": truncated compressed gap stream."));
+        }
+        running_id += static_cast<uint64_t>(gap);
+        if (running_id >= static_cast<uint64_t>(num_nodes)) {
+          return absl::DataLossError(absl::StrCat(
+              "Node ", node_id, ": compressed neighbor ID ", running_id,
+              " out of range [0, ", num_nodes, ")."));
+        }
+      }
+      return degree;
+    }
+  }
+
   // Prefetches the offset table entry for `node_id`.
   void PrefetchOffsetRange(GingerNodeId node_id) const {
     ABSL_DCHECK_GE(node_id, 0);
@@ -357,9 +458,9 @@ class CompressedCSRGraph {
         absl::MakeConstSpan(neighborhood, end_offset - offset));
   }
 
-  const std::vector<uint8_t> compressed_targets_;
-  const CompressedOffsets offsets_;
-  const int64_t num_arcs_;
+  std::vector<uint8_t> compressed_targets_;
+  CompressedOffsets offsets_;
+  int64_t num_arcs_;
 };
 
 }  // namespace ginger

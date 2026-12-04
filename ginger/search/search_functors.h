@@ -264,9 +264,7 @@ using DatasetSearchScorer =
 inline absl::StatusOr<DatasetBuildScorer> GetDatasetBuildScorer(
     CoordinateType coordinate_type, DistanceMetric metric,
     const SpanDataset* dataset) {
-  if (metric != SQUARED_L2 && metric != DOT_PRODUCT) {
-    return absl::InvalidArgumentError("Unsupported distance metric.");
-  }
+  ABSL_RETURN_IF_ERROR(ValidateDistanceMetric(metric));
 
   const bool is_squared_l2 = metric == SQUARED_L2;
   switch (coordinate_type) {
@@ -291,9 +289,7 @@ inline absl::StatusOr<DatasetSearchScorer> GetDatasetSearchScorer(
     const SpanDataset* dataset, absl::Span<const float> float_query = {},
     absl::Span<const int8_t> int8_query = {},
     absl::Span<const uint8_t> uint8_query = {}) {
-  if (metric != SQUARED_L2 && metric != DOT_PRODUCT) {
-    return absl::InvalidArgumentError("Unsupported distance metric.");
-  }
+  ABSL_RETURN_IF_ERROR(ValidateDistanceMetric(metric));
 
   const bool is_squared_l2 = metric == SQUARED_L2;
   switch (coordinate_type) {

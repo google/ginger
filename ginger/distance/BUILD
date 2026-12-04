@@ -129,6 +129,7 @@ cc_test(
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
+        "@highway//:hwy",
     ],
 )
 

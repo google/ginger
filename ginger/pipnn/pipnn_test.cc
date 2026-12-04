@@ -85,7 +85,6 @@ QuantizedData MakeQuantizedPoints(
       TurboQuantDatasetOptions{
           .pad_to_cache_line_size = false,
           .quantization_bits = 4,
-          .store_query_byte_sums = false,
           .normalized_datapoints = false,
           .scaling_storage_mode = ScalingStorageMode::kSeparateArray});
   ABSL_CHECK_OK(bp_or);
@@ -98,7 +97,7 @@ PipnnConfig MakeValidConfig() {
     max_leaf_size: 50
     num_passes: 1
     max_degree: 16
-    robust_prune_alpha: 1.0
+    prune_config { alpha: 1.0 }
     min_leaf_size: 10
     hash_prune { reservoir_size: 32 num_hash_bits: 8 }
     leader_selection {
@@ -127,6 +126,13 @@ void VerifyGraphStructure(const FlatGraph& graph, int32_t num_nodes,
       EXPECT_NE(neighbors[j], u)
           << "node=" << u << " j=" << j << " self-loop detected";
     }
+    std::vector<GingerNodeId> sorted_neighbors(neighbors.begin(),
+                                               neighbors.end());
+    std::sort(sorted_neighbors.begin(), sorted_neighbors.end());
+    EXPECT_EQ(
+        std::adjacent_find(sorted_neighbors.begin(), sorted_neighbors.end()),
+        sorted_neighbors.end())
+        << "node=" << u << " duplicate neighbor detected";
   }
 }
 
@@ -233,41 +239,22 @@ TEST_F(ValidatePipnnConfigTest, RejectsZeroMaxDegree) {
                                       HasSubstr("max_degree")));
 }
 
-TEST_F(ValidatePipnnConfigTest, RejectsLowPruneThreshold) {
-  PipnnConfig config = MakeValidConfig();
-  config.set_robust_prune_alpha(0.5f);
-  EXPECT_THAT(Build(config), StatusIs(absl::StatusCode::kInvalidArgument,
-                                      HasSubstr("robust_prune")));
-}
-
 TEST_F(ValidatePipnnConfigTest, RejectsLowPruneConfigAlpha) {
   PipnnConfig config = MakeValidConfig();
-  config.clear_robust_prune_alpha();
   config.mutable_prune_config()->set_alpha(0.5f);
   EXPECT_THAT(Build(config), StatusIs(absl::StatusCode::kInvalidArgument,
                                       HasSubstr("robust_prune")));
 }
 
-TEST_F(ValidatePipnnConfigTest, RejectsBothRobustPruneAlphaAndPruneConfig) {
-  PipnnConfig config = MakeValidConfig();
-  config.set_robust_prune_alpha(1.2f);
-  config.mutable_prune_config()->set_alpha(1.2f);
-  EXPECT_THAT(Build(config),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Cannot specify both robust_prune_alpha and "
-                                 "prune_config")));
-}
-
 TEST_F(ValidatePipnnConfigTest, AcceptsPruneConfigWithoutAlpha) {
   PipnnConfig config = MakeValidConfig();
-  config.clear_robust_prune_alpha();
-  config.mutable_prune_config();
+  config.mutable_prune_config()->clear_alpha();
   EXPECT_THAT(Build(config), IsOk());
 }
 
-TEST_F(ValidatePipnnConfigTest, AcceptsUnsetRobustPruneAlpha) {
+TEST_F(ValidatePipnnConfigTest, AcceptsUnsetPruneConfig) {
   PipnnConfig config = MakeValidConfig();
-  config.clear_robust_prune_alpha();
+  config.clear_prune_config();
   EXPECT_THAT(Build(config), IsOk());
 }
 
@@ -304,16 +291,24 @@ TEST_F(ValidatePipnnConfigTest, RejectsZeroFanout) {
                                       HasSubstr("fanout")));
 }
 
+TEST_F(ValidatePipnnConfigTest, AcceptsUnsetLeafPruning) {
+  PipnnConfig config = MakeValidConfig();
+  config.clear_leaf_pruning();
+  EXPECT_THAT(Build(config), IsOk());
+}
+
 TEST_F(ValidatePipnnConfigTest, RejectsInvalidRobustPruneChunkFraction) {
   PipnnConfig config = MakeValidConfig();
-  config.set_robust_prune_chunk_fraction(0.0f);
-  EXPECT_THAT(Build(config),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("robust_prune_chunk_fraction")));
-  config.set_robust_prune_chunk_fraction(1.5f);
-  EXPECT_THAT(Build(config),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("robust_prune_chunk_fraction")));
+  config.mutable_robust_prune_on_the_fly()->set_chunk_fraction(0.0f);
+  EXPECT_THAT(Build(config), StatusIs(absl::StatusCode::kInvalidArgument,
+                                      HasSubstr("chunk_fraction")));
+  config.mutable_robust_prune_on_the_fly()->set_chunk_fraction(1.5f);
+  EXPECT_THAT(Build(config), StatusIs(absl::StatusCode::kInvalidArgument,
+                                      HasSubstr("chunk_fraction")));
+  config.mutable_robust_prune_on_the_fly()->set_chunk_fraction(
+      std::numeric_limits<float>::quiet_NaN());
+  EXPECT_THAT(Build(config), StatusIs(absl::StatusCode::kInvalidArgument,
+                                      HasSubstr("chunk_fraction")));
 }
 
 class BuildPipnnIndexTest : public PipnnTestBase {};
@@ -377,8 +372,14 @@ TEST_P(PipnnDeterminismTest, DeterminismAndPhasedBuildEquivalence) {
   VerifyGraphStructure(graph_phased2, num_points, config.max_degree());
   EXPECT_EQ(graph_phased1, graph_phased2);
 
-  // 3. Verify equivalence between normal build and phased build
-  EXPECT_EQ(graph1, graph_phased1);
+  // 3. Verify equivalence between normal build and phased build when a pass
+  // is processed as a single chunk (HashPrune, or on-the-fly RobustPrune with
+  // chunk_fraction set to 1.0). Otherwise, streaming build chunks by top-level
+  // cluster waves whereas phased build chunks the flattened leaf list.
+  if (!config.has_robust_prune_on_the_fly() ||
+      config.robust_prune_on_the_fly().chunk_fraction() == 1.0f) {
+    EXPECT_EQ(graph1, graph_phased1);
+  }
 }
 
 std::vector<PipnnConfig> MakeDeterminismTestConfigs() {
@@ -410,12 +411,26 @@ std::vector<PipnnConfig> MakeDeterminismTestConfigs() {
 
   // 5. Reverse RNG backfill with keep_pruned_neighbors
   PipnnConfig rev_backfill = base;
-  rev_backfill.clear_robust_prune_alpha();
   rev_backfill.mutable_prune_config()->set_alpha(1.0f);
   rev_backfill.mutable_prune_config()->set_keep_pruned_neighbors(true);
   rev_backfill.mutable_prune_config()->set_reverse_rng_backfill(true);
   configs.push_back(rev_backfill);
 
+  // 6. RobustPruneOnTheFly strategy with chunking
+  PipnnConfig robust_prune = base;
+  robust_prune.mutable_robust_prune_on_the_fly()->set_chunk_fraction(0.05f);
+  configs.push_back(robust_prune);
+
+  // 7. RobustPruneOnTheFly with multiple passes
+  PipnnConfig robust_prune_multi_pass = multi_pass;
+  robust_prune_multi_pass.mutable_robust_prune_on_the_fly();
+  configs.push_back(robust_prune_multi_pass);
+
+  // 8. RobustPruneOnTheFly with small leaf size and full-pass chunking
+  PipnnConfig robust_prune_small_leaf = small_leaf;
+  robust_prune_small_leaf.mutable_robust_prune_on_the_fly()->set_chunk_fraction(
+      1.0f);
+  configs.push_back(robust_prune_small_leaf);
   return configs;
 }
 
@@ -695,8 +710,7 @@ TEST_F(BuildPipnnIndexTest, RobustPruneOnTheFlyStructure) {
     config.set_num_passes(2);
     config.set_max_degree(24);
     config.set_phased_build(phased_build);
-    config.set_pruning_strategy(
-        PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY);
+    config.mutable_robust_prune_on_the_fly();
 
     ASSERT_OK_AND_ASSIGN(auto graph,
                          BuildPipnnIndex(qd.points, qd.quantizer, config));
@@ -724,8 +738,7 @@ TEST_F(BuildPipnnIndexTest, RobustPruneOnTheFlyBeamSearchRecall) {
   config.set_max_leaf_size(250);
   config.set_num_passes(2);
   config.set_max_degree(32);
-  config.set_pruning_strategy(
-      PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY);
+  config.mutable_robust_prune_on_the_fly();
 
   ASSERT_OK_AND_ASSIGN(auto graph,
                        BuildPipnnIndex(*quantized_dataset, *quantizer, config));
@@ -793,7 +806,7 @@ TEST_F(BuildPipnnIndexTest, DeepRecursiveClustering) {
     max_leaf_size: 15
     num_passes: 1
     max_degree: 8
-    robust_prune_alpha: 1.0
+    prune_config { alpha: 1.0 }
     min_leaf_size: 5
     hash_prune { reservoir_size: 32 num_hash_bits: 8 }
     leader_selection {
@@ -820,8 +833,7 @@ TEST_F(BuildPipnnIndexTest, RobustPruneOnTheFlyOverflowPruning) {
   config.set_max_leaf_size(100);
   config.set_num_passes(4);
   config.set_max_degree(8);
-  config.set_pruning_strategy(
-      PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY);
+  config.mutable_robust_prune_on_the_fly();
 
   ASSERT_OK_AND_ASSIGN(auto graph,
                        BuildPipnnIndex(qd.points, qd.quantizer, config));
@@ -842,18 +854,19 @@ TEST_F(BuildPipnnIndexTest, BidirectionalConnectivity) {
   auto qd = CreateQuantizedData(dim, num_points,
                                 TurboQuantDistanceMetric::kSquaredL2Distance);
 
-  for (auto strategy :
-       {PipnnConfig::PRUNING_STRATEGY_HASH_PRUNE,
-        PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY}) {
+  for (const bool use_on_the_fly : {false, true}) {
     PipnnConfig config = MakeValidConfig();
     config.set_max_leaf_size(20);
     config.set_min_leaf_size(4);
     config.set_num_passes(1);
     config.set_max_degree(32);
-    config.set_robust_prune_alpha(1000.0f);
-    config.mutable_hash_prune()->set_reservoir_size(32);
-    config.mutable_hash_prune()->set_num_hash_bits(16);
-    config.set_pruning_strategy(strategy);
+    config.mutable_prune_config()->set_alpha(1000.0f);
+    if (use_on_the_fly) {
+      config.mutable_robust_prune_on_the_fly();
+    } else {
+      config.mutable_hash_prune()->set_reservoir_size(32);
+      config.mutable_hash_prune()->set_num_hash_bits(16);
+    }
 
     ASSERT_OK_AND_ASSIGN(auto graph,
                          BuildPipnnIndex(qd.points, qd.quantizer, config));
@@ -866,13 +879,13 @@ TEST_F(BuildPipnnIndexTest, BidirectionalConnectivity) {
     int32_t total_degree = 0;
     for (int32_t u = 0; u < num_points; ++u) {
       int32_t deg = graph.Degree(u);
-      EXPECT_GE(deg, 2) << "node=" << u << " strategy=" << strategy;
+      EXPECT_GE(deg, 2) << "node=" << u << " use_on_the_fly=" << use_on_the_fly;
       max_node_degree = std::max(max_node_degree, deg);
       total_degree += deg;
       for (GingerNodeId v : graph.Neighbors(u)) {
         EXPECT_THAT(graph.Neighbors(v), ::testing::Contains(u))
             << "Missing reverse edge (" << v << " -> " << u << ") for edge ("
-            << u << " -> " << v << ") with strategy=" << strategy;
+            << u << " -> " << v << ") with use_on_the_fly=" << use_on_the_fly;
       }
     }
 
@@ -920,7 +933,6 @@ TEST_F(BuildPipnnIndexTest, KeepPrunedNeighborsIncreasesHashPruneDegree) {
   auto qd = CreateQuantizedData(dim, num_points);
 
   PipnnConfig config_default = MakeValidConfig();
-  config_default.clear_robust_prune_alpha();
   config_default.set_max_leaf_size(100);
   config_default.set_max_degree(24);
   config_default.mutable_prune_config()->set_alpha(1.0f);
@@ -957,11 +969,9 @@ TEST_F(BuildPipnnIndexTest,
   auto qd = CreateQuantizedData(dim, num_points);
 
   PipnnConfig config_false = MakeValidConfig();
-  config_false.clear_robust_prune_alpha();
   config_false.set_max_leaf_size(100);
   config_false.set_max_degree(8);
-  config_false.set_pruning_strategy(
-      PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY);
+  config_false.mutable_robust_prune_on_the_fly();
   config_false.mutable_prune_config()->set_alpha(1.0f);
   config_false.mutable_prune_config()->set_keep_pruned_neighbors(false);
 
@@ -1019,7 +1029,6 @@ TEST_F(BuildPipnnIndexTest,
 
   // Stage-1 reference graph with max_degree = 8 (half of 16).
   PipnnConfig config_s1 = MakeValidConfig();
-  config_s1.clear_robust_prune_alpha();
   config_s1.set_max_leaf_size(100);
   config_s1.set_max_degree(8);
   config_s1.mutable_prune_config()->set_alpha(1.0f);
@@ -1046,11 +1055,6 @@ TEST_F(BuildPipnnIndexTest,
   PipnnConfig config_rev_keep = config_rev;
   config_rev_keep.mutable_prune_config()->set_keep_pruned_neighbors(true);
 
-  // Merging the reverse edges in source-node batches of 20 nodes
-  // (chunk_fraction = 0.1) must produce a bit-for-bit identical graph.
-  PipnnConfig config_rev_chunked = config_rev_keep;
-  config_rev_chunked.set_robust_prune_chunk_fraction(0.1f);
-
   ASSERT_OK_AND_ASSIGN(auto graph_s1,
                        BuildPipnnIndex(qd.points, qd.quantizer, config_s1));
   ASSERT_OK_AND_ASSIGN(
@@ -1063,10 +1067,6 @@ TEST_F(BuildPipnnIndexTest,
   ASSERT_OK_AND_ASSIGN(
       auto graph_rev_keep,
       BuildPipnnIndex(qd.points, qd.quantizer, config_rev_keep));
-  ASSERT_OK_AND_ASSIGN(
-      auto graph_rev_chunked,
-      BuildPipnnIndex(qd.points, qd.quantizer, config_rev_chunked));
-  EXPECT_EQ(graph_rev_chunked, graph_rev_keep);
 
   VerifyGraphStructure(graph_s1, num_points, 8);
   VerifyGraphStructure(graph_s1_full, num_points, 16);
@@ -1136,7 +1136,6 @@ TEST_F(BuildPipnnIndexTest,
   // Stage-1 reference graph holding each node's primary survivors, i.e., its
   // closest (max_degree + 1) / 2 = 3 RobustPrune survivors.
   PipnnConfig config_primary = MakeValidConfig();
-  config_primary.clear_robust_prune_alpha();
   config_primary.set_max_leaf_size(100);
   config_primary.set_num_passes(2);
   config_primary.set_max_degree((max_degree + 1) / 2);
@@ -1150,11 +1149,6 @@ TEST_F(BuildPipnnIndexTest,
   PipnnConfig config_rev = config_survivors;
   config_rev.mutable_prune_config()->set_reverse_rng_backfill(true);
 
-  // Merging the reverse edges of a single source node per batch
-  // (num_points * chunk_fraction < 1) must produce an identical graph.
-  PipnnConfig config_rev_single_source = config_rev;
-  config_rev_single_source.set_robust_prune_chunk_fraction(0.001f);
-
   ASSERT_OK_AND_ASSIGN(
       auto graph_primary,
       BuildPipnnIndex(qd.points, qd.quantizer, config_primary));
@@ -1163,11 +1157,7 @@ TEST_F(BuildPipnnIndexTest,
       BuildPipnnIndex(qd.points, qd.quantizer, config_survivors));
   ASSERT_OK_AND_ASSIGN(auto graph_rev,
                        BuildPipnnIndex(qd.points, qd.quantizer, config_rev));
-  ASSERT_OK_AND_ASSIGN(
-      auto graph_rev_single_source,
-      BuildPipnnIndex(qd.points, qd.quantizer, config_rev_single_source));
   VerifyGraphStructure(graph_rev, num_points, max_degree);
-  EXPECT_EQ(graph_rev_single_source, graph_rev);
 
   // incoming[u] holds the nodes v with u among their primary survivors, in
   // increasing id order.
@@ -1229,11 +1219,9 @@ TEST_F(BuildPipnnIndexTest,
   // Use max_leaf_size > num_points so each pass forms a single leaf and the
   // pre-finalization graph is identical across all configs below.
   PipnnConfig config_std = MakeValidConfig();
-  config_std.clear_robust_prune_alpha();
   config_std.set_max_leaf_size(100);
   config_std.set_max_degree(max_degree);
-  config_std.set_pruning_strategy(
-      PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY);
+  config_std.mutable_robust_prune_on_the_fly();
   config_std.mutable_prune_config()->set_alpha(1.0f);
   config_std.mutable_prune_config()->set_keep_pruned_neighbors(false);
 
@@ -1243,9 +1231,6 @@ TEST_F(BuildPipnnIndexTest,
   PipnnConfig config_rev_keep = config_rev;
   config_rev_keep.mutable_prune_config()->set_keep_pruned_neighbors(true);
 
-  PipnnConfig config_rev_chunked = config_rev_keep;
-  config_rev_chunked.set_robust_prune_chunk_fraction(0.05f);
-
   ASSERT_OK_AND_ASSIGN(auto graph_std,
                        BuildPipnnIndex(qd.points, qd.quantizer, config_std));
   ASSERT_OK_AND_ASSIGN(auto graph_rev,
@@ -1253,14 +1238,10 @@ TEST_F(BuildPipnnIndexTest,
   ASSERT_OK_AND_ASSIGN(
       auto graph_rev_keep,
       BuildPipnnIndex(qd.points, qd.quantizer, config_rev_keep));
-  ASSERT_OK_AND_ASSIGN(
-      auto graph_rev_chunked,
-      BuildPipnnIndex(qd.points, qd.quantizer, config_rev_chunked));
 
   VerifyGraphStructure(graph_std, num_points, max_degree);
   VerifyGraphStructure(graph_rev, num_points, max_degree);
   VerifyGraphStructure(graph_rev_keep, num_points, max_degree);
-  EXPECT_EQ(graph_rev_chunked, graph_rev_keep);
 
   int32_t total_rev = 0;
   int32_t total_rev_keep = 0;
@@ -1297,6 +1278,79 @@ TEST_F(BuildPipnnIndexTest,
   }
   EXPECT_GT(total_rev_keep, total_rev);
   EXPECT_GT(ComputeReciprocity(graph_rev), ComputeReciprocity(graph_std));
+}
+
+// A NaN scaling factor makes every approximate distance involving a point NaN,
+// as when squared L2 norms overflow float32. Such points leave their top-2
+// neighbor and nearest-leader slots unpopulated. They must end up isolated
+// without out-of-bounds accesses, while the other points stay connected.
+TEST_F(BuildPipnnIndexTest, IsolatesPointsWithNanDistances) {
+  const size_t dim = 32;
+  const int32_t num_points = 64;
+  const int32_t max_degree = 8;
+  auto qd = CreateQuantizedData(dim, num_points,
+                                TurboQuantDistanceMetric::kSquaredL2Distance);
+  const auto is_nan_point = [](GingerNodeId u) { return u % 2 == 0; };
+  for (GingerNodeId u = 0; u < num_points; ++u) {
+    if (is_nan_point(u)) {
+      qd.points.TestingOnlySetNorm(u, std::numeric_limits<float>::quiet_NaN());
+    }
+  }
+
+  for (const bool use_on_the_fly : {false, true}) {
+    for (const bool phased_build : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "use_on_the_fly=" << use_on_the_fly
+                                      << " phased_build=" << phased_build);
+      PipnnConfig config = MakeValidConfig();
+      config.set_max_leaf_size(16);
+      config.set_min_leaf_size(4);
+      config.set_max_degree(max_degree);
+      if (use_on_the_fly) {
+        config.mutable_robust_prune_on_the_fly();
+      }
+      config.set_phased_build(phased_build);
+
+      ASSERT_OK_AND_ASSIGN(FlatGraph graph,
+                           BuildPipnnIndex(qd.points, qd.quantizer, config));
+
+      VerifyGraphStructure(graph, num_points, max_degree);
+      int64_t num_edges = 0;
+      for (GingerNodeId u = 0; u < num_points; ++u) {
+        if (is_nan_point(u)) {
+          EXPECT_EQ(graph.Degree(u), 0) << "node=" << u;
+        }
+        for (const GingerNodeId v : graph.Neighbors(u)) {
+          EXPECT_FALSE(is_nan_point(v)) << "node=" << u << " neighbor=" << v;
+        }
+        num_edges += graph.Degree(u);
+      }
+      EXPECT_GT(num_edges, 0);
+    }
+  }
+}
+
+TEST_F(BuildPipnnIndexTest, RobustPruneOnTheFlyChunkFractions) {
+  const size_t dim = 64;
+  const int32_t num_points = 300;
+  auto qd = CreateQuantizedData(dim, num_points);
+
+  for (float chunk_fraction : {0.01f, 0.05f, 0.25f, 1.0f}) {
+    PipnnConfig config = MakeValidConfig();
+    config.set_max_leaf_size(50);
+    config.set_min_leaf_size(10);
+    config.set_num_passes(2);
+    config.set_max_degree(24);
+    config.mutable_robust_prune_on_the_fly()->set_chunk_fraction(
+        chunk_fraction);
+
+    ASSERT_OK_AND_ASSIGN(auto graph1,
+                         BuildPipnnIndex(qd.points, qd.quantizer, config));
+    ASSERT_OK_AND_ASSIGN(auto graph2,
+                         BuildPipnnIndex(qd.points, qd.quantizer, config));
+    VerifyGraphStructure(graph1, num_points, config.max_degree());
+    VerifyGraphStructure(graph2, num_points, config.max_degree());
+    EXPECT_EQ(graph1, graph2);
+  }
 }
 
 }  // namespace

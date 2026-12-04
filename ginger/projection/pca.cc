@@ -14,14 +14,17 @@
 
 #include "ginger/projection/pca.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "Eigen/Core"
 #include "ginger/dataset.h"
@@ -43,14 +46,39 @@ absl::StatusOr<std::unique_ptr<PcaProjection>> PcaProjection::Create(
     }
     case MATRIX_REPRESENTATION_FLOAT:
       return FloatPcaProjection::Create(std::move(projection_matrix));
-    case MATRIX_REPRESENTATION_UNSPECIFIED:
-      return absl::InvalidArgumentError(
-          "Matrix representation must be specified in PcaProjectionConfig.");
     default:
-      return absl::InvalidArgumentError(
-          absl::StrCat("Unsupported matrix representation: ",
-                       config.matrix_representation()));
+      ABSL_UNREACHABLE();
   }
+}
+
+absl::Status PcaProjection::ValidateMatrixDimensions(int32_t input_dim,
+                                                     int32_t output_dim) {
+  if (output_dim <= 0 || input_dim <= 0) {
+    return absl::InvalidArgumentError(
+        "Projection matrix dimensions must be strictly positive.");
+  }
+  if (output_dim > input_dim) {
+    return absl::InvalidArgumentError(
+        "Output dimension must be smaller than or equal to input dimension.");
+  }
+  return absl::OkStatus();
+}
+
+absl::Status PcaProjection::ValidateProjectArgs(
+    absl::Span<const float> query, absl::Span<float> output) const {
+  if (query.size() != static_cast<size_t>(input_dim_)) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Query dimensionality (%d) does not match PCA input "
+                        "dimensionality (%d).",
+                        query.size(), input_dim_));
+  }
+  if (output.size() != static_cast<size_t>(output_dim_)) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Output dimensionality (%d) does not match PCA output "
+                        "dimensionality (%d).",
+                        output.size(), output_dim_));
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::vector<float>> PcaProjection::Project(

@@ -25,6 +25,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "ginger/graph/varint.h"
 #include "ginger/types.h"
@@ -438,6 +439,188 @@ void DecodeAdaptive(absl::Span<const uint8_t> input,
   ABSL_DCHECK_LE(cursor, input_end);
 }
 
+absl::Status ValidateAdaptive(absl::Span<const uint8_t> input, size_t count,
+                              GingerNodeId max_node_id) {
+  if (count == 0) {
+    return absl::OkStatus();
+  }
+  if (max_node_id <= 0) {
+    return absl::DataLossError("Adaptive gap neighbor ID out of range.");
+  }
+  if (input.empty()) {
+    return absl::DataLossError("Truncated adaptive gap stream: missing tag.");
+  }
+  const uint8_t* cursor = input.data();
+  const uint8_t* const input_end = cursor + input.size();
+  const uint8_t tag = *cursor++;
+  if ((tag & kReservedTagBits) != 0) {
+    return absl::DataLossError("Invalid adaptive gap tag: reserved bits set.");
+  }
+  const int book = (tag >> kBookTagShift) & kBookTagMask;
+  const bool compressed_controls = (tag & kCompressedControlsTagBit) != 0;
+
+  uint32_t prev_id = 0;
+  size_t remaining = count;
+  if ((tag & kAnchorTagBit) != 0) {
+    uint32_t initial_id = 0;
+    const char* next = VarintEngine::Parse32WithLimit(
+        reinterpret_cast<const char*>(cursor),
+        reinterpret_cast<const char*>(input_end), &initial_id);
+    if (next == nullptr) {
+      return absl::DataLossError("Truncated adaptive gap anchor varint.");
+    }
+    cursor = reinterpret_cast<const uint8_t*>(next);
+    if (initial_id >= static_cast<uint32_t>(max_node_id)) {
+      return absl::DataLossError(absl::StrCat(
+          "Adaptive gap anchor neighbor ID ", initial_id, " out of range [0, ",
+          max_node_id, ")."));
+    }
+    prev_id = initial_id;
+    --remaining;
+    if (remaining == 0) {
+      return absl::DataLossError(
+          "Invalid adaptive gap stream: anchor with no group-coded values.");
+    }
+  }
+
+  const size_t num_groups = (remaining - 1) / 4 + 1;
+  alignas(16) uint8_t expanded_controls[16] = {};
+  const uint8_t* controls = nullptr;
+  if (compressed_controls) {
+    if (remaining > kMaxSparseControlValues) {
+      return absl::DataLossError(
+          "Invalid adaptive gap stream: sparse controls exceed max values.");
+    }
+    constexpr size_t kSparseMaskBytes = 2;
+    if (static_cast<size_t>(input_end - cursor) < kSparseMaskBytes) {
+      return absl::DataLossError(
+          "Truncated adaptive gap stream: missing sparse control mask.");
+    }
+    const uint16_t mask = static_cast<uint16_t>(cursor[0]) |
+                          (static_cast<uint16_t>(cursor[1]) << 8);
+    if (num_groups < 16 && (mask >> num_groups) != 0) {
+      return absl::DataLossError(
+          "Invalid adaptive gap stream: non-canonical sparse control mask.");
+    }
+    cursor += kSparseMaskBytes;
+    const size_t non_zero = static_cast<size_t>(std::popcount(mask));
+    if (static_cast<size_t>(input_end - cursor) < non_zero) {
+      return absl::DataLossError(
+          "Truncated adaptive gap stream: missing sparse control bytes.");
+    }
+    for (size_t group = 0; group < num_groups; ++group) {
+      if ((mask & (uint16_t{1} << group)) != 0) {
+        expanded_controls[group] = *cursor++;
+      }
+    }
+    controls = expanded_controls;
+  } else {
+    if (static_cast<size_t>(input_end - cursor) < num_groups) {
+      return absl::DataLossError(
+          "Truncated adaptive gap stream: missing control bytes.");
+    }
+    controls = cursor;
+    cursor += num_groups;
+  }
+
+  // Verify the total payload byte length up front using `kLengths`.
+  const size_t full_groups = remaining / 4;
+  const size_t tail_values = remaining % 4;
+  size_t required_bytes = 0;
+  for (size_t g = 0; g < full_groups; ++g) {
+    required_bytes += kLengths[book][controls[g]];
+  }
+  size_t tail_bytes = 0;
+  if (tail_values != 0) {
+    const uint8_t tail_control = controls[full_groups];
+    int bits = 0;
+    for (size_t j = 0; j < tail_values; ++j) {
+      bits += kWidths[book][(tail_control >> (2 * j)) & 3];
+    }
+    tail_bytes = static_cast<size_t>((bits + 7) / 8);
+    required_bytes += tail_bytes;
+  }
+  if (static_cast<size_t>(input_end - cursor) < required_bytes) {
+    return absl::DataLossError(
+        "Truncated adaptive gap stream: missing payload bytes.");
+  }
+
+  // Decode in fixed-size stack chunks via `DecodeGroups` / `DecodeGroupsScalar`
+  // and verify unsigned monotonicity (`cur >= prev_id`, which catches any
+  // uint32_t prefix-sum wrap-around) and `cur < max_node_id`.
+  const uint32_t max_id_u32 = static_cast<uint32_t>(max_node_id);
+  constexpr size_t kChunkValues = 64;
+  GingerNodeId decoded[kChunkValues];
+  auto decode_slice = [&](const uint8_t* ctrl, const uint8_t* data,
+                          uint32_t init_id, absl::Span<GingerNodeId> out) {
+#if HWY_TARGET == HWY_SCALAR
+    return DecodeGroupsScalar(ctrl, data, book, init_id, out);
+#else
+    if (book == 0) {
+      return DecodeGroups<true>(ctrl, data, kTables[0], kLengths[0], init_id,
+                                out);
+    }
+    return DecodeGroups<false>(ctrl, data, kTables[book], kLengths[book],
+                               init_id, out);
+#endif
+  };
+  auto check_chunk = [&](absl::Span<const GingerNodeId> chunk) -> absl::Status {
+    for (const GingerNodeId id : chunk) {
+      const uint32_t cur = static_cast<uint32_t>(id);
+      if (cur < prev_id || cur >= max_id_u32) {
+        return absl::DataLossError(absl::StrCat(
+            "Adaptive gap neighbor ID ", cur, " out of range [", prev_id, ", ",
+            max_node_id, ")."));
+      }
+      prev_id = cur;
+    }
+    return absl::OkStatus();
+  };
+
+  size_t group_idx = 0;
+  size_t values_left = remaining;
+  while (values_left > 0) {
+    // Batch full groups that have at least `kSlopBytes` readable past their
+    // start (up to `kChunkValues` values) directly from `cursor`.
+    size_t chunk_groups = 0;
+    size_t chunk_bytes = 0;
+    while (chunk_groups < kChunkValues / 4 && group_idx + chunk_groups < full_groups) {
+      const size_t len = kLengths[book][controls[group_idx + chunk_groups]];
+      if (static_cast<size_t>(input_end - (cursor + chunk_bytes)) <
+          std::max<size_t>(len, 16)) {
+        break;
+      }
+      chunk_bytes += len;
+      ++chunk_groups;
+    }
+    if (chunk_groups > 0) {
+      const size_t n = chunk_groups * 4;
+      cursor = decode_slice(controls + group_idx, cursor, prev_id,
+                            absl::MakeSpan(decoded, n));
+      ABSL_RETURN_IF_ERROR(check_chunk(absl::MakeConstSpan(decoded, n)));
+      group_idx += chunk_groups;
+      values_left -= n;
+      continue;
+    }
+    // Near `input_end` (or for the final partial group), copy the single
+    // group's payload bytes into a zeroed 32-byte stack buffer so SIMD 16-byte
+    // loads never read past `input_end` even without caller-provided slop.
+    const size_t n = std::min<size_t>(4, values_left);
+    const size_t len =
+        (n == 4) ? static_cast<size_t>(kLengths[book][controls[group_idx]])
+                 : tail_bytes;
+    alignas(16) uint8_t safe_buf[32] = {};
+    std::memcpy(safe_buf, cursor, len);
+    decode_slice(controls + group_idx, safe_buf, prev_id,
+                 absl::MakeSpan(decoded, n));
+    ABSL_RETURN_IF_ERROR(check_chunk(absl::MakeConstSpan(decoded, n)));
+    cursor += len;
+    ++group_idx;
+    values_left -= n;
+  }
+  return absl::OkStatus();
+}
+
 #if HWY_TARGET == HWY_SCALAR
 void MeasureBooks(absl::Span<const GingerNodeId> gaps, BookSizes& sizes) {
   sizes = BookSizes{};
@@ -554,6 +737,7 @@ HWY_AFTER_NAMESPACE();
 #if HWY_ONCE
 namespace ginger {
 HWY_EXPORT(DecodeAdaptive);
+HWY_EXPORT(ValidateAdaptive);
 HWY_EXPORT(MeasureBooks);
 namespace {
 
@@ -722,6 +906,12 @@ absl::StatusOr<size_t> AdaptiveGapEncoder::Encode(
 void AdaptiveGapDecoder::DecodeGaps(absl::Span<const uint8_t> input,
                                     absl::Span<GingerNodeId> output) {
   HWY_DYNAMIC_DISPATCH(DecodeAdaptive)(input, output);
+}
+
+absl::Status AdaptiveGapDecoder::ValidateGaps(absl::Span<const uint8_t> input,
+                                              size_t count,
+                                              GingerNodeId max_node_id) {
+  return HWY_DYNAMIC_DISPATCH(ValidateAdaptive)(input, count, max_node_id);
 }
 }  // namespace ginger
 #endif

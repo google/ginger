@@ -62,7 +62,7 @@
 //       sums (adjusting for uint8 database points vs. int8 queries).
 // 2. Inner Panel Loop (RunPanelLoop):
 //    Iterate over database panels (optionally starting at `panel_start` for
-//    lower-triangle computations). The loop is unrolled by 4, 2, and 1 panels
+//    upper-triangle computations). The loop is unrolled by 4, 2, and 1 panels
 //    to maximize pipelining. For each panel block:
 //    a. MicroKernelAccumulate:
 //       Compute dot products between the `kQueriesPerBatch` queries and the
@@ -131,7 +131,7 @@ struct QueryBatch {
 // clang-format on
 
 #include "ginger/turboquant/many_to_many/accumulate-inl.h"
-#include "ginger/turboquant/many_to_many/vec_group-inl.h"
+#include "ginger/turboquant/simd/vec_group-inl.h"
 #include "hwy/highway.h"
 
 namespace ginger {
@@ -298,7 +298,7 @@ HWY_INLINE void ComputePanelScores(
 //   db_sqr_norms      - Array of database squared norms (floats), used only
 //                       when is_l2 is true.
 //
-//   lower_triangle    - If true, limits panel loop to lower-triangle
+//   upper_triangle    - If true, limits panel loop to upper-triangle
 //                       (query_start_idx / NF).
 //
 //   panel_pointer_fn  - Callable `(size_t p) -> const uint8_t*` returning the
@@ -334,7 +334,7 @@ template <size_t kQueriesPerBatch, class PanelPtrFn, class InitBatchFn,
           class PanelScoresConsumerFn, class ReduceBatchFn>
 void RunQueryLoop(size_t num_queries, bool is_l2, size_t num_panels,
                   size_t tiles_per_vector, const float* db_norm_scaling_factors,
-                  const float* db_sqr_norms, bool lower_triangle,
+                  const float* db_sqr_norms, bool upper_triangle,
                   PanelPtrFn panel_pointer_fn, InitBatchFn init_batch_fn,
                   PanelScoresConsumerFn panel_scores_consumer_fn,
                   ReduceBatchFn reduce_batch_fn) {
@@ -357,7 +357,7 @@ void RunQueryLoop(size_t num_queries, bool is_l2, size_t num_panels,
           hn::Set(di32, 128 * query_batch.byte_sums[q]);
     });
 
-    const size_t panel_start = lower_triangle ? (query_start_idx / NF) : 0;
+    const size_t panel_start = upper_triangle ? (query_start_idx / NF) : 0;
 
     // The outer GEMM loop processes queries in blocks of `kQueriesPerBatch` to
     // amortize the cost of loading database points across multiple queries.
@@ -398,13 +398,13 @@ template <size_t kQueriesPerBatch, class PanelPtrFn, class InitBatchFn,
 void RunQueryLoop(const DecodedQueryView& decoded_view, size_t num_queries,
                   size_t num_panels, size_t tiles_per_vector,
                   const float* db_norm_scaling_factors,
-                  const float* db_sqr_norms, bool lower_triangle,
+                  const float* db_sqr_norms, bool upper_triangle,
                   PanelPtrFn panel_pointer_fn, InitBatchFn init_batch_fn,
                   PanelScoresConsumerFn panel_scores_consumer_fn,
                   ReduceBatchFn reduce_batch_fn) {
   RunQueryLoop<kQueriesPerBatch>(
       num_queries, decoded_view.is_l2, num_panels, tiles_per_vector,
-      db_norm_scaling_factors, db_sqr_norms, lower_triangle,
+      db_norm_scaling_factors, db_sqr_norms, upper_triangle,
       std::move(panel_pointer_fn),
       [&decoded_view, &init_batch_fn](
           size_t query_start_idx, size_t num_active_queries,

@@ -23,6 +23,7 @@
 
 #include "gmock/gmock.h"
 #include "ginger/internal/gunit_support.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "ginger/graph/compressed_graph_builder.h"
@@ -237,6 +238,99 @@ TYPED_TEST(CompressedGraphTest, GraphWithUnsortedNeighbors) {
 
   CSRGraph graph = CreateCSRGraph(adjacency_list);
   ValidateGraphs(graph, CompressGraph<CSRGraph, TypeParam>(graph));
+}
+
+TYPED_TEST(CompressedGraphTest, ValidateNodeCoversAllConfigs) {
+  const GingerNodeId num_nodes = 16;
+  std::vector<std::vector<GingerNodeId>> adjacency_list(num_nodes);
+  adjacency_list[0] = {1, 2, 3, 4, 10, 12, 13, 14};
+  adjacency_list[1] = {0, 15};
+  adjacency_list[2] = {};
+  const CSRGraph graph = CreateCSRGraph(adjacency_list);
+  const CompressedCSRGraph<TypeParam> compressed =
+      CompressGraph<CSRGraph, TypeParam>(graph);
+  for (GingerNodeId u = 0; u < num_nodes; ++u) {
+    const auto degree = compressed.ValidateNode(u);
+    ASSERT_TRUE(degree.ok()) << "node " << u << ": " << degree.status();
+    EXPECT_EQ(*degree, graph.Degree(u));
+  }
+  EXPECT_EQ(compressed.ValidateNode(-1).status().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(compressed.ValidateNode(num_nodes).status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+template <typename Config>
+CompressedCSRGraph<Config> MakeNode0Graph(size_t num_nodes,
+                                          std::vector<uint8_t> node0_bytes,
+                                          int64_t num_arcs) {
+  const int64_t size = static_cast<int64_t>(node0_bytes.size());
+  std::vector<int64_t> offsets(num_nodes + 1, size);
+  offsets[0] = 0;
+  return CompressedCSRGraph<Config>(std::move(offsets), std::move(node0_bytes),
+                                    num_arcs);
+}
+
+TEST(CompressedGraphValidationTest, RejectsMalformedVarintIntervalAndStreamVByte) {
+  // Plain varint gaps: truncated gap stream and out-of-range neighbor ID.
+  EXPECT_EQ(MakeNode0Graph<VarintConfig>(/*num_nodes=*/2,
+                                         {/*degree=*/2, /*gap0=*/1},
+                                         /*num_arcs=*/2)
+                .ValidateNode(0)
+                .status()
+                .code(),
+            absl::StatusCode::kDataLoss);
+  EXPECT_EQ(MakeNode0Graph<VarintConfig>(/*num_nodes=*/2,
+                                         {/*degree=*/1, /*gap0=*/5},
+                                         /*num_arcs=*/1)
+                .ValidateNode(0)
+                .status()
+                .code(),
+            absl::StatusCode::kDataLoss);
+
+  // Interval encoding: truncated interval entry, length exceeding degree, and
+  // interval neighbor ID out of range.
+  // raw_degree = (degree=4 << 1) | 1 (has_intervals), num_intervals = 1,
+  // missing delta_left/delta_length.
+  EXPECT_EQ(MakeNode0Graph<IntervalVarintConfig>(/*num_nodes=*/4,
+                                                 {(4 << 1) | 1, 1},
+                                                 /*num_arcs=*/4)
+                .ValidateNode(0)
+                .status()
+                .code(),
+            absl::StatusCode::kDataLoss);
+  // raw_degree = (degree=4 << 1) | 1, num_intervals = 1, delta_left = 0,
+  // delta_length = 2 -> length = 2 + kIntervalThreshold (5) > degree (4).
+  EXPECT_EQ(MakeNode0Graph<IntervalVarintConfig>(/*num_nodes=*/4,
+                                                 {(4 << 1) | 1, 1, 0, 2},
+                                                 /*num_arcs=*/4)
+                .ValidateNode(0)
+                .status()
+                .code(),
+            absl::StatusCode::kDataLoss);
+  // 5 nodes: raw_degree = (degree=4 << 1) | 1, num_intervals = 1,
+  // delta_left = 3, delta_length = 0 -> [3..5], right_extreme=5 >= 5.
+  EXPECT_EQ(MakeNode0Graph<IntervalVarintConfig>(/*num_nodes=*/5,
+                                                 {(4 << 1) | 1, 1, 3, 0},
+                                                 /*num_arcs=*/4)
+                .ValidateNode(0)
+                .status()
+                .code(),
+            absl::StatusCode::kDataLoss);
+
+  // StreamVByteDecoder::ValidateGaps: truncated control bytes, truncated
+  // payload bytes, and out-of-range neighbor ID.
+  EXPECT_EQ(StreamVByteDecoder::ValidateGaps({}, /*count=*/1, /*max_node_id=*/4)
+                .code(),
+            absl::StatusCode::kDataLoss);
+  EXPECT_EQ(StreamVByteDecoder::ValidateGaps(std::vector<uint8_t>{0x00},
+                                             /*count=*/1, /*max_node_id=*/4)
+                .code(),
+            absl::StatusCode::kDataLoss);
+  EXPECT_EQ(StreamVByteDecoder::ValidateGaps(std::vector<uint8_t>{0x00, 0x05},
+                                             /*count=*/1, /*max_node_id=*/4)
+                .code(),
+            absl::StatusCode::kDataLoss);
 }
 
 }  // namespace

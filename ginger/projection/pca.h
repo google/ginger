@@ -105,6 +105,11 @@ class PcaProjection {
         output_dim_(output_dim),
         matrix_representation_(matrix_representation) {}
 
+  static absl::Status ValidateMatrixDimensions(int32_t input_dim,
+                                               int32_t output_dim);
+  absl::Status ValidateProjectArgs(absl::Span<const float> query,
+                                   absl::Span<float> output) const;
+
  private:
   int32_t input_dim_ = 0;
   int32_t output_dim_ = 0;

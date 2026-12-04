@@ -92,7 +92,7 @@ inline void ScalarDecodeDbPanel(const uint8_t* db_data, size_t db_stride,
 HWY_BEFORE_NAMESPACE();
 
 #include "ginger/turboquant/many_to_many/decode_db-inl.h"
-#include "ginger/turboquant/many_to_many/vec_group-inl.h"  // NOLINT
+#include "ginger/turboquant/simd/vec_group-inl.h"  // NOLINT
 
 namespace ginger {
 namespace HWY_NAMESPACE {

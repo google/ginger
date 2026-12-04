@@ -21,7 +21,9 @@
 #ifndef GINGER_TURBOQUANT_SCORING_SIMD_HELPERS_INL_H_
 #define GINGER_TURBOQUANT_SCORING_SIMD_HELPERS_INL_H_
 #include "absl/log/absl_check.h"
+#include "ginger/turboquant/codebooks/centroid_tables.h"
 #include "ginger/turboquant/codebooks/piecewise_cubic.h"
+#include "ginger/turboquant/codebooks/uniform_grid.h"
 #endif  // GINGER_TURBOQUANT_SCORING_SIMD_HELPERS_INL_H_
 
 // Highway's reinclude guard toggle.
@@ -38,6 +40,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include "hwy/highway.h"
 
@@ -56,10 +59,8 @@ namespace hn = hwy::HWY_NAMESPACE;
 // Strategy (compile-time + runtime):
 //   k == 8:  Byte-aligned PromoteTo.
 //   k == 4, N*4 <= 32:  Broadcast uint32, per-lane shift, mask.
-//   k == 4, N*4 > 32, HWY_TARGET <= HWY_AVX3:
-//           TableLookupBytes shuffle (AVX-512 optimized).
-//   k == 6, N == 16, HWY_TARGET <= HWY_AVX3:
-//           TableLookupBytes shuffle (AVX-512 optimized).
+//   k == 4, N == 16:  TableLookupBytes shuffle.
+//   k == 6, N == 16:  TableLookupBytes shuffle.
 //   k in {1,2,3,6}, N*k <= 32:  Broadcast uint32, per-lane shift, mask.
 //   N*k in (32, 64]:  Half-split, two uint32 broadcasts.
 //   N*k > 64:  Half-split, two uint64 broadcasts + TruncateTo.
@@ -94,8 +95,8 @@ HWY_INLINE hn::Vec<UInt32> LoadPackedBits(const UInt32 du,
   // Cases below: N*k > 32, guaranteed byte-aligned.
   ABSL_DCHECK_EQ(intra_byte, 0u);
 
-#if HWY_TARGET <= HWY_AVX3
-  // Case 3: Optimized nibble shuffle for k=4 on AVX-512 wide vectors (N=16).
+#if HWY_TARGET != HWY_SCALAR
+  // Case 3: Optimized nibble shuffle for k=4 on 16-lane vectors.
   //
   // For N=16, 16 nibbles = 64 bits (8 bytes) of packed data [B0..B7].
   // We load the 8 bytes as a uint64 and broadcast to every 64-bit lane, so
@@ -106,27 +107,28 @@ HWY_INLINE hn::Vec<UInt32> LoadPackedBits(const UInt32 du,
   //   Lane  2 (even): [B1,B2,B3,B4] -> nibble 2 is low nibble of B1
   //   Lane  3 (odd):  [B1,B2,B3,B4] -> nibble 3 is high nibble of B1
   // Even lanes shift right by 0, odd lanes by 4, then mask with 0x0F.
-  if constexpr (k == 4) {
-    const hn::Repartition<uint8_t, UInt32> du8;
-    // Load N/2 bytes as uint64, broadcast into every 64-bit lane.
-    uint64_t word64 = 0;
-    memcpy(&word64, data + byte_offset,
-           std::min<size_t>(hwy::DivCeil(N * k, 8), sizeof(word64)));
-    const auto dup =
-        hn::BitCast(du8, hn::Set(hn::Repartition<uint64_t, UInt32>{}, word64));
-    // Shuffle: byte lane j should hold byte j/8 + j%4, so each uint32
-    // lane gets the byte pair containing its nibble.
-    const auto iota8 = hn::Iota(du8, 0);
-    const auto shuf =
-        hn::Add(hn::ShiftRight<3>(iota8), hn::And(iota8, hn::Set(du8, 3)));
-    const auto shuffled = hn::BitCast(du, hn::TableLookupBytes(dup, shuf));
-    // Even lanes need low nibble (shift 0), odd lanes need high (shift 4).
-    // nibble_shifts = [0, 4, 0, 4, ...]
-    const auto nibble_shifts =
-        hn::ShiftLeft<2>(hn::And(hn::Iota(du, 0), hn::Set(du, 1u)));
-    return hn::And(hn::Shr(shuffled, nibble_shifts), hn::Set(du, kMask));
+  if constexpr (k == 4 && hn::MaxLanes(du) >= 16) {
+    if (N == 16) {
+      const hn::Repartition<uint8_t, UInt32> du8;
+      // Load 8 bytes as uint64, broadcast into every 64-bit lane.
+      uint64_t word64 = 0;
+      memcpy(&word64, data + byte_offset, sizeof(word64));
+      const auto dup = hn::BitCast(
+          du8, hn::Set(hn::Repartition<uint64_t, UInt32>{}, word64));
+      // Shuffle: byte lane j should hold byte j/8 + j%4, so each uint32
+      // lane gets the byte pair containing its nibble.
+      const auto iota8 = hn::Iota(du8, 0);
+      const auto shuf =
+          hn::Add(hn::ShiftRight<3>(iota8), hn::And(iota8, hn::Set(du8, 3)));
+      const auto shuffled = hn::BitCast(du, hn::TableLookupBytes(dup, shuf));
+      // Even lanes need low nibble (shift 0), odd lanes need high (shift 4).
+      // nibble_shifts = [0, 4, 0, 4, ...]
+      const auto nibble_shifts =
+          hn::ShiftLeft<2>(hn::And(hn::Iota(du, 0), hn::Set(du, 1u)));
+      return hn::And(hn::Shr(shuffled, nibble_shifts), hn::Set(du, kMask));
+    }
   }
-  // Case 3b: Optimized 6-bit shuffle for k=6 on AVX-512 wide vectors (N=16).
+  // Case 3b: Optimized 6-bit shuffle for k=6 on 16-lane vectors.
   //
   // For N=16, 16 6-bit values = 96 bits (12 bytes) of packed data [B0..B11],
   // consisting of 4 groups of 4 values (3 bytes = 24 bits per 128-bit block).
@@ -134,7 +136,7 @@ HWY_INLINE hn::Vec<UInt32> LoadPackedBits(const UInt32 du,
   // so every 128-bit block holds [B0..B11, B8..B11]. Within block b (0..3),
   // all 4 uint32 lanes select the 4 bytes starting at 3*b, shift right by
   // [0, 6, 12, 18], and mask with 0x3F.
-  if constexpr (k == 6) {
+  if constexpr (k == 6 && hn::MaxLanes(du) >= 16) {
     if (N == 16) {
       const hn::Repartition<uint8_t, UInt32> du8;
       const hn::Repartition<uint64_t, UInt32> du64;
@@ -155,7 +157,7 @@ HWY_INLINE hn::Vec<UInt32> LoadPackedBits(const UInt32 du,
       return hn::And(hn::Shr(shuffled, shifts), hn::Set(du, kMask));
     }
   }
-#endif  // HWY_TARGET <= HWY_AVX3
+#endif  // HWY_TARGET != HWY_SCALAR
 
   // Case 4: Half-split for N*k in (32, 64]. Each half fits in uint32.
   if (N * k <= 64) {
@@ -191,6 +193,27 @@ HWY_INLINE hn::Vec<UInt32> LoadPackedBits(const UInt32 du,
         hn::TruncateTo(
             dh, hn::And(hn::Shr(hn::Set(du64, lo_word), shifts64), mask64)));
   }
+}
+
+// Extracts the `{base_code, extra_val}` (4-bit base code and `kBitsPerDim`-bit
+// extra sub-index) for a single dimension `d`. Relies on the +1 trailing
+// padding byte allocated by `TurboQuantCodec::GetExtraPrecisionBytes` for the
+// 2-byte read.
+template <int kBitsPerDim>
+HWY_INLINE std::pair<uint8_t, uint8_t> DecodeSingleDim(
+    const uint8_t* HWY_RESTRICT dp_quant, const uint8_t* HWY_RESTRICT dp_extra,
+    size_t d) {
+  static_assert(kBitsPerDim >= 1 &&
+                (kBitsPerDim <= 4 || kBitsPerDim == 6 || kBitsPerDim == 8));
+  const int nibble_shift = (d % 2) * 4;
+  const uint8_t base_code = (dp_quant[d / 2] >> nibble_shift) & 0x0F;
+
+  const size_t bit_offset = d * kBitsPerDim;
+  constexpr uint8_t kExtraMask = (1u << kBitsPerDim) - 1;
+  uint16_t two_bytes;
+  memcpy(&two_bytes, dp_extra + (bit_offset / 8), sizeof(two_bytes));
+  const uint8_t extra_val = (two_bytes >> (bit_offset % 8)) & kExtraMask;
+  return {base_code, extra_val};
 }
 
 // PiecewiseCubicCentroid: evaluates the 4+k (k = 6, 8) centroid as
@@ -237,8 +260,53 @@ HWY_INLINE hn::Vec<Float> PiecewiseCubicCentroid(Float df, UInt32 du, Int32 di,
   return hn::BitCast(df, hn::Xor(hn::BitCast(du, v), sign));
 }
 
-// LookupCentroid: looks up float centroid values given 4-bit base codes and
-// k-bit extra sub-indices.
+// LookupUniformGridCentroid: reconstructs signed float centroids for the
+// per-bucket MSE-optimal uniform-grid inner codebook (`kUniformGrid<k>`)
+// as `signed_shift[code] + extra * signed_step[code]` using 16-entry register
+// table lookups and a single FMA across all k in {1, 2, 3, 4, 6, 8}.
+template <int k, class Float, class UInt32, class Int32>
+HWY_INLINE hn::Vec<Float> LookupUniformGridCentroid(
+    Float df, UInt32 du, Int32 di, hn::Vec<UInt32> codes,
+    hn::Vec<UInt32> extra) {
+  static_assert(k >= 1 && (k <= 4 || k == 6 || k == 8));
+  const auto& grid = ::ginger::turboquant_codebooks::kUniformGrid<k>;
+  const auto extra_f = hn::ConvertTo(df, hn::BitCast(di, extra));
+  const size_t N = hn::Lanes(df);
+  if (N == 16) {
+    // All 16 signed entries fit in one register; index directly by 4-bit code.
+    const auto idx = hn::IndicesFromVec(df, codes);
+    return hn::MulAdd(
+        hn::TableLookupLanes(hn::Load(df, grid.signed_step), idx), extra_f,
+        hn::TableLookupLanes(hn::Load(df, grid.signed_shift), idx));
+  }
+  if (N == 8 || N == 4) {
+    // Fewer than 16 entries fit per register; use `signed_x[b + 8] ==
+    // -signed_x[b]` to look up the 8 positive buckets (`code & 7`), then XOR in
+    // the sign bit (code bit 3 -> IEEE-754 bit 31).
+    const auto idx = hn::IndicesFromVec(df, hn::And(codes, hn::Set(du, 7u)));
+    hn::Vec<Float> step;
+    hn::Vec<Float> shift;
+    if (N == 8) {
+      step = hn::TableLookupLanes(hn::Load(df, grid.signed_step), idx);
+      shift = hn::TableLookupLanes(hn::Load(df, grid.signed_shift), idx);
+    } else {
+      step = hn::TwoTablesLookupLanes(df, hn::Load(df, grid.signed_step),
+                                      hn::Load(df, grid.signed_step + 4), idx);
+      shift =
+          hn::TwoTablesLookupLanes(df, hn::Load(df, grid.signed_shift),
+                                   hn::Load(df, grid.signed_shift + 4), idx);
+    }
+    const auto magnitude = hn::MulAdd(step, extra_f, shift);
+    const auto sign = hn::ShiftLeft<28>(hn::And(codes, hn::Set(du, 8u)));
+    return hn::BitCast(df, hn::Xor(hn::BitCast(du, magnitude), sign));
+  }
+  const auto code_i = hn::BitCast(di, codes);
+  return hn::MulAdd(hn::GatherIndex(df, grid.signed_step, code_i), extra_f,
+                    hn::GatherIndex(df, grid.signed_shift, code_i));
+}
+
+// LookupCentroid: looks up non-uniform Lloyd-Max float centroids given 4-bit
+// base codes and k-bit extra sub-indices.
 //
 // Encapsulates the table-lookup strategy:
 //   k=1,2: positive centroids table with TableLookupLanes /
@@ -249,11 +317,15 @@ HWY_INLINE hn::Vec<Float> PiecewiseCubicCentroid(Float df, UInt32 du, Int32 di,
 //   k=6,8: piecewise-cubic evaluation on N=16, otherwise GatherIndex on the
 //          signed centroids table (same values).
 template <int k, class Float, class UInt32, class Int32>
-HWY_INLINE hn::Vec<Float> LookupCentroid(
-    Float df, UInt32 du, Int32 di, hn::Vec<UInt32> codes, hn::Vec<UInt32> extra,
-    const float* HWY_RESTRICT pos_table,
-    const float* HWY_RESTRICT signed_table) {
+HWY_INLINE hn::Vec<Float> LookupCentroid(Float df, UInt32 du, Int32 di,
+                                         hn::Vec<UInt32> codes,
+                                         hn::Vec<UInt32> extra) {
   static_assert(k >= 1 && (k <= 4 || k == 6 || k == 8));
+  const float* HWY_RESTRICT pos_table =
+      ::ginger::turboquant_internal::kPositiveCentroidTable<(k <= 2 ? k : 1)>
+          .table;
+  const float* HWY_RESTRICT signed_table =
+      ::ginger::turboquant_internal::kSignedCentroidTable<k>.table;
   const size_t N = hn::Lanes(df);
   if constexpr (k == 1) {
     const auto bucket_mask = hn::Set(du, 7u);
@@ -348,6 +420,44 @@ HWY_INLINE hn::Vec<Float> LookupCentroid(
     return hn::GatherIndex(df, signed_table, hn::BitCast(di, full_idx));
   }
 }
+
+// Non-uniform Lloyd-Max inner codebook policy for scoring and dequantization.
+template <int k>
+struct LloydCodebook {
+  static_assert(k >= 1 && (k <= 4 || k == 6 || k == 8));
+  static constexpr int kBitsPerDim = k;
+
+  static HWY_INLINE float LookupScalar(uint8_t base_code, uint8_t extra_val) {
+    return ::ginger::turboquant_internal::kSignedCentroidTable<k>.Get(
+        base_code, extra_val);
+  }
+
+  template <class Float, class UInt32, class Int32>
+  static HWY_INLINE hn::Vec<Float> LookupSimd(Float df, UInt32 du, Int32 di,
+                                              hn::Vec<UInt32> codes,
+                                              hn::Vec<UInt32> extra) {
+    return LookupCentroid<k>(df, du, di, codes, extra);
+  }
+};
+
+// Uniform-grid inner codebook policy for scoring and dequantization.
+template <int k>
+struct UniformGridCodebook {
+  static_assert(k >= 1 && (k <= 4 || k == 6 || k == 8));
+  static constexpr int kBitsPerDim = k;
+
+  static HWY_INLINE float LookupScalar(uint8_t base_code, uint8_t extra_val) {
+    return ::ginger::turboquant_codebooks::kUniformGrid<k>.Centroid(base_code,
+                                                                    extra_val);
+  }
+
+  template <class Float, class UInt32, class Int32>
+  static HWY_INLINE hn::Vec<Float> LookupSimd(Float df, UInt32 du, Int32 di,
+                                              hn::Vec<UInt32> codes,
+                                              hn::Vec<UInt32> extra) {
+    return LookupUniformGridCentroid<k>(df, du, di, codes, extra);
+  }
+};
 
 }  // namespace turboquant_internal
 // NOLINTNEXTLINE(google-readability-namespace-comments)

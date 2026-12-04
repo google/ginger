@@ -346,6 +346,45 @@ TEST(CompressedGraphIOTest, LoadGraphWithDecreasingOffsets) {
       StatusIs(absl::StatusCode::kDataLoss));
 }
 
+TEST(CompressedGraphIOTest, RejectsMalformedNeighborLists) {
+  auto check_rejected = [](int64_t num_nodes, int64_t num_arcs,
+                           const std::vector<int64_t>& offsets,
+                           const std::vector<uint8_t>& targets,
+                           absl::string_view expected_substr) {
+    FakeIndex index;
+    CompressedGraphHeader header;
+    header.set_num_nodes(num_nodes);
+    header.set_num_arcs(num_arcs);
+    header.set_num_compressed_bytes(static_cast<int64_t>(targets.size()));
+    ASSERT_OK(
+        index.WriteTextProto("ginger_compressed_graph.header.pbtxt", header));
+    ASSERT_OK(index.WriteArray<int64_t>("ginger_compressed_graph.offsets",
+                                        absl::MakeConstSpan(offsets)));
+    ASSERT_OK(index.WriteArray<uint8_t>("ginger_compressed_graph.targets",
+                                        absl::MakeConstSpan(targets)));
+    EXPECT_THAT(
+        internal::ReadCompressedGraph<CompressedGraphConfig>(index).status(),
+        StatusIs(absl::StatusCode::kDataLoss, HasSubstr(expected_substr)));
+  };
+
+  // Truncated degree (empty slice for node 0).
+  check_rejected(1, 0, {0, 0}, {}, "Node 0");
+  // Degree exceeds num_nodes (degree = 5 with a full 5-zero-gap stream for
+  // a 2-node graph).
+  check_rejected(
+      2, 5, {0, 9, 10}, {5, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0}, "degree 5");
+  // Reserved bits set in adaptive gap tag (degree = 1, tag = 0xc0).
+  check_rejected(2, 1, {0, 2, 3}, {1, 0xc0, 0}, "reserved bits");
+  // Truncated adaptive gap payload (degree = 1, tag = 0x00, control = 0x00,
+  // missing 1-byte payload).
+  check_rejected(2, 1, {0, 3, 4}, {1, 0x00, 0x00, 0}, "missing payload");
+  // Out-of-range neighbor ID (degree = 1, tag = 0x00 (book 0, 8-bit width),
+  // control = 0x00, gap = 5 >= num_nodes=2).
+  check_rejected(2, 1, {0, 4, 5}, {1, 0x00, 0x00, 5, 0}, "out of range");
+  // Header num_arcs disagrees with sum of decoded node degrees (1 vs 2).
+  check_rejected(2, 2, {0, 4, 5}, {1, 0x00, 0x00, 1, 0}, "num_arcs");
+}
+
 TEST(CompressedGraphIOTest, LoadNonExistentGraph) {
   std::string prefix =
       absl::StrCat(::testing::TempDir(), "/non_existent_compressed_graph");
@@ -811,6 +850,65 @@ TEST(GingerSearcherIOTest,
 
   EXPECT_THAT(internal::ReadGingerSearcher(index).status(),
               StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(GingerSearcherIOTest, SaveAndLoadUniformInnerGridDataset) {
+  constexpr int kDim = 16;
+  constexpr int kNumPoints = 8;
+
+  auto tq = std::make_shared<TurboQuantCodec>(kDim, /*seed=*/42);
+  std::vector<std::vector<float>> points_data(kNumPoints,
+                                              std::vector<float>(kDim));
+  std::vector<absl::Span<const float>> points_spans;
+  for (int i = 0; i < kNumPoints; ++i) {
+    for (int j = 0; j < kDim; ++j) {
+      points_data[i][j] = static_cast<float>(i + j + 1);
+    }
+    points_spans.push_back(absl::MakeSpan(points_data[i]));
+  }
+
+  GingerSearcherConfig config;
+  config.set_distance_metric(DOT_PRODUCT);
+  config.mutable_turbo_quant()->set_extra_bits(4);
+  auto graph = std::make_unique<FlatGraph>(kNumPoints, 2);
+  graph->SetNeighbors(0, {1});
+  ASSERT_OK_AND_ASSIGN(
+      auto quantized,
+      TurboQuantDatasetSoA::Create(
+          *tq, absl::MakeSpan(points_spans),
+          TurboQuantDatasetOptions{.quantization_bits = 8,
+                                   .uniform_inner_grid = true}));
+  ASSERT_OK_AND_ASSIGN(
+      auto searcher,
+      GingerSearcherBuilder(config)
+          .AddQuantizedDataset(
+              std::make_shared<TurboQuantDatasetSoA>(std::move(quantized)), tq)
+          .AddIndex(std::move(graph))
+          .Build());
+
+  FakeIndex index;
+  ASSERT_OK(
+      internal::WriteGingerSearcher(index, *searcher, /*save_datasets=*/true));
+  ASSERT_OK_AND_ASSIGN(auto loaded, internal::ReadGingerSearcher(index));
+
+  const auto& orig_ds = *GingerSearcherAccess::quantized_dataset(*searcher);
+  const auto& loaded_ds = *GingerSearcherAccess::quantized_dataset(*loaded);
+  EXPECT_TRUE(loaded_ds.uniform_inner_grid());
+  ASSERT_EQ(loaded_ds.num_datapoints(), orig_ds.num_datapoints());
+  std::vector<float> orig_deq(kDim);
+  std::vector<float> loaded_deq(kDim);
+  for (size_t i = 0; i < orig_ds.num_datapoints(); ++i) {
+    const auto orig_view = orig_ds.DataPointView(i);
+    const auto loaded_view = loaded_ds.DataPointView(i);
+    EXPECT_TRUE(loaded_view.uniform_inner_grid);
+    EXPECT_EQ(loaded_view.quantized_data, orig_view.quantized_data);
+    EXPECT_EQ(loaded_view.extra_precision_data, orig_view.extra_precision_data);
+    EXPECT_EQ(loaded_view.norm_scaling_factor_4plusk,
+              orig_view.norm_scaling_factor_4plusk);
+    orig_ds.DequantizeToRotatedSpace(i, absl::MakeSpan(orig_deq));
+    loaded_ds.DequantizeToRotatedSpace(i, absl::MakeSpan(loaded_deq));
+    EXPECT_EQ(loaded_deq, orig_deq);
+  }
 }
 
 TEST(GingerSearcherIOTest, SaveAndLoadWithJlCandidateFiltering) {
@@ -1548,6 +1646,7 @@ TEST_F(GingerSearcherBuilderIOTest, RecomputePcaTqJlWithDropDataset) {
   ASSERT_OK_AND_ASSIGN(auto loaded,
                        b.AddDataset(dataset_).SetDropDataset(true).Build());
   EXPECT_EQ(*loaded, *searcher);
+  EXPECT_EQ(loaded->turbo_quant_extra_bits(), 2);
   CheckTqJl(*loaded, *searcher);
 }
 
@@ -1899,7 +1998,7 @@ TEST_F(GingerSearcherBuilderIOTest, AttachDatasetChecksFingerprint) {
   ASSERT_OK_AND_ASSIGN(GingerSearcherBuilder swapped,
                        LoadGingerSearcherBuilder(path));
   EXPECT_THAT(swapped.AddDataset(shuffled).Build(),
-              StatusIs(absl::StatusCode::kFailedPrecondition,
+              StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("does not match the dataset")));
 }
 
@@ -1963,7 +2062,7 @@ TEST_F(GingerSearcherBuilderIOTest,
   ASSERT_OK_AND_ASSIGN(GingerSearcherBuilder mismatched,
                        LoadGingerSearcherBuilder(path));
   EXPECT_THAT(mismatched.AddDataset(tail_modified).Build(),
-              StatusIs(absl::StatusCode::kFailedPrecondition,
+              StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("does not match the dataset")));
 }
 
@@ -2001,7 +2100,7 @@ TEST_F(GingerSearcherBuilderIOTest,
     ASSERT_OK_AND_ASSIGN(GingerSearcherBuilder builder,
                          LoadGingerSearcherBuilder(path));
     EXPECT_THAT(builder.AddDataset(wrong).Build(),
-                StatusIs(absl::StatusCode::kFailedPrecondition,
+                StatusIs(absl::StatusCode::kInvalidArgument,
                          HasSubstr("does not match the dataset")));
   };
 
@@ -2051,7 +2150,7 @@ TEST_F(GingerSearcherBuilderIOTest,
                        LoadGingerSearcherBuilder(builder_path));
   mutable_copy_->get<float>(0)[0] += 1.0f;
   EXPECT_THAT(mismatched.AddDataset(mutable_copy_).Build(),
-              StatusIs(absl::StatusCode::kFailedPrecondition,
+              StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("does not match the dataset")));
 }
 

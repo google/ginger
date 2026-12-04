@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <utility>
 
+#include "absl/base/attributes.h"
+#include "absl/base/prefetch.h"
 #include "absl/log/absl_check.h"
 #include "absl/types/span.h"
 #include "ginger/types.h"
@@ -101,6 +103,11 @@ class FastVisitedTable {
       Resize(capacity() * 2);
     }
     return true;
+  }
+
+  // Prefetches the first slot that `Insert(id)` probes.
+  ABSL_ATTRIBUTE_ALWAYS_INLINE void Prefetch(GingerNodeId id) const {
+    absl::PrefetchToLocalCache(&table_[GetIndex(id)]);
   }
 
   size_t capacity() const { return table_.size(); }

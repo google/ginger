@@ -34,6 +34,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "ginger/build_progress.h"
@@ -202,10 +203,11 @@ struct GingerSearcher::PreparedQuery {
 };
 
 absl::StatusOr<std::unique_ptr<GingerSearcher>> GingerSearcher::Create(
-    const GingerSearcherConfig& config, std::shared_ptr<SpanDataset> dataset,
+    const GingerSearcherConfig& config,
+    std::shared_ptr<const SpanDataset> dataset,
     std::function<void(const IndexBuildProgress&)> progress_callback) {
   return GingerSearcherBuilder(config)
-      .AddMutableDataset(std::move(dataset))
+      .AddDataset(std::move(dataset))
       .SetProgressCallback(std::move(progress_callback))
       .Build();
 }
@@ -285,6 +287,7 @@ absl::StatusOr<std::vector<DistanceAndId>> GingerSearcher::FindNeighbors(
 
   FilterTopK(results, options.num_neighbors());
   RemapCandidateIds(results);
+  results.shrink_to_fit();
   return results;
 }
 
@@ -297,11 +300,7 @@ SearchOptions GingerSearcher::DefaultSearchOptions(int num_neighbors,
   options.set_search_space(use_tq ? SEARCH_SPACE_TURBO_QUANT
                                   : SEARCH_SPACE_FLOAT);
 
-  const TurboQuantDatasetSoA* extra_bits_dataset =
-      rerank_quantized_dataset_ != nullptr ? rerank_quantized_dataset_.get()
-                                           : quantized_dataset_.get();
-  if (extra_bits_dataset != nullptr &&
-      extra_bits_dataset->extra_bits_per_dim() > 0) {
+  if (turbo_quant_extra_bits() > 0) {
     options.set_reranking_strategy(RERANKING_STRATEGY_TURBO_QUANT_EXTRA_BITS);
   } else if (use_tq && dataset_ != nullptr &&
              dataset_->coordinate_type() == CoordinateType::kFloat) {
@@ -330,23 +329,11 @@ absl::StatusOr<GingerSearcher::PreparedQuery> GingerSearcher::PrepareQuery(
       use_tq || (use_tq_extra_bits && !use_rerank_dataset);
 
   // Unpacks the underlying representation from `search_query` and initializes
-  // `query`. For non-quantized queries, it validates type compatibility with
-  // the dataset and prepares a TurboQuant query if searching in quantized
-  // space or reranking with extra bits from `quantized_dataset_`. For
-  // pre-quantized inputs, it stores the TurboQuant query directly.
+  // `query`. `ValidateSearchOptions` has already verified coordinate type and
+  // dimensionality compatibility.
   PreparedQuery query;
   auto visitor = absl::Overload{
       [&]<typename T>(absl::Span<const T> span) -> absl::Status {
-        if (coordinate_type() != CoordinateTypeFor<T>()) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              CoordinateTypeName<T>(), " query is only supported for ",
-              CoordinateTypeName<T>(), " datasets."));
-        }
-        if (span.size() != static_cast<size_t>(dimensionality_)) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Query has ", span.size(), " dimensions, but the searcher has ",
-              dimensionality_, "."));
-        }
         query.SetData(span);
 
         if (needs_turboquant_query) {
@@ -381,19 +368,7 @@ absl::StatusOr<GingerSearcher::PreparedQuery> GingerSearcher::PrepareQuery(
       },
       [&](std::reference_wrapper<const TurboQuantQuery> ref) -> absl::Status {
         ABSL_CHECK(quantizer_ != nullptr);
-        const TurboQuantQuery& tq_query = ref.get();
-        if (tq_query.dimensionality() != quantizer_->dimensionality()) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "TurboQuant query has ", tq_query.dimensionality(),
-              " dimensions, but the searcher's TurboQuant codec has ",
-              quantizer_->dimensionality(), "."));
-        }
-        if (use_tq_extra_bits && tq_query.float_query_data().empty()) {
-          return absl::InvalidArgumentError(
-              "TurboQuant query is missing float query data required for extra "
-              "bits reranking.");
-        }
-        query.unowned_turboquant = &tq_query;
+        query.unowned_turboquant = &ref.get();
         return absl::OkStatus();
       },
       [&](const TurboQuantBasePointView& view) {
@@ -620,11 +595,7 @@ absl::Status GingerSearcher::ValidateSearchOptions(
           "Extra bits reranking with a rerank dataset requires float query "
           "vectors.");
     }
-    const TurboQuantDatasetSoA* extra_bits_dataset =
-        rerank_quantized_dataset_ != nullptr ? rerank_quantized_dataset_.get()
-                                             : quantized_dataset_.get();
-    if (extra_bits_dataset == nullptr ||
-        extra_bits_dataset->extra_bits_per_dim() <= 0) {
+    if (turbo_quant_extra_bits() <= 0) {
       return absl::FailedPreconditionError(
           "Extra bits reranking requested but quantized dataset has no extra "
           "bits.");
@@ -664,7 +635,43 @@ absl::Status GingerSearcher::ValidateSearchOptions(
     }
   }
 
-  return absl::OkStatus();
+  const bool use_tq_extra_bits =
+      options.reranking_strategy() == RERANKING_STRATEGY_TURBO_QUANT_EXTRA_BITS;
+  auto validate_query = absl::Overload{
+      [&]<typename T>(absl::Span<const T> span) -> absl::Status {
+        if (coordinate_type() != CoordinateTypeFor<T>()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              CoordinateTypeName<T>(), " query is only supported for ",
+              CoordinateTypeName<T>(), " datasets."));
+        }
+        if (span.size() != static_cast<size_t>(dimensionality_)) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Query has ", span.size(), " dimensions, but the searcher has ",
+              dimensionality_, "."));
+        }
+        return absl::OkStatus();
+      },
+      [&](std::reference_wrapper<const TurboQuantQuery> ref) -> absl::Status {
+        ABSL_CHECK(quantizer_ != nullptr);
+        const TurboQuantQuery& tq_query = ref.get();
+        if (tq_query.dimensionality() != quantizer_->dimensionality()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "TurboQuant query has ", tq_query.dimensionality(),
+              " dimensions, but the searcher's TurboQuant codec has ",
+              quantizer_->dimensionality(), "."));
+        }
+        if (use_tq_extra_bits && tq_query.float_query_data().empty()) {
+          return absl::InvalidArgumentError(
+              "TurboQuant query is missing float query data required for extra "
+              "bits reranking.");
+        }
+        return absl::OkStatus();
+      },
+      [](const TurboQuantBasePointView&) -> absl::Status {
+        return absl::OkStatus();
+      },
+  };
+  return std::visit(validate_query, search_query.data());
 }
 
 }  // namespace ginger

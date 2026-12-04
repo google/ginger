@@ -408,6 +408,14 @@ void ManyToManyTurboQuantTopKImpl(const TurboQuantDatasetSoA& queries,
   });
 }
 
+void ManyToManyTurboQuantSymmetricTopKImpl(const TurboQuantDatasetSoA& points,
+                                           IndexSubset subset,
+                                           TopKState& state) {
+  ExecuteTopK(state, [&](auto&& callback) {
+    ManyToManyTurboQuantSymmetric(points, subset, callback, state.workspace);
+  });
+}
+
 void ManyToManyTurboQuantTopKPreTransposedImpl(
     const TurboQuantDatasetSoA& queries,
     const PreTransposedTurboQuantDataset& database, IndexSubset query_subset,
@@ -492,6 +500,7 @@ HWY_EXPORT(ManyToManyTurboQuantTop1Impl);
 HWY_EXPORT(ManyToManyTurboQuantTop1PreTransposedImpl);
 HWY_EXPORT(ManyToManyTurboQuantTopKImpl);
 HWY_EXPORT(ManyToManyTurboQuantTopKPreTransposedImpl);
+HWY_EXPORT(ManyToManyTurboQuantSymmetricTopKImpl);
 
 namespace {
 
@@ -665,6 +674,24 @@ absl::Span<const TopKResult> ManyToManyTurboQuantTopK(
   return ManyToManyTurboQuantTop1OrTopK(
       queries, database, query_subset, k, std::numeric_limits<float>::max(),
       initial_thresholds, ManyToManyTopKStateAccess::Get(state));
+}
+
+absl::Span<const TopKResult> ManyToManyTurboQuantSymmetricTopK(
+    const TurboQuantDatasetSoA& points, IndexSubset subset, int k,
+    ManyToManyTopKState& state, absl::Span<const float> initial_thresholds) {
+  if (!initial_thresholds.empty()) {
+    ABSL_CHECK_EQ(initial_thresholds.size(), subset.size());
+  }
+  TopKState& s = ManyToManyTopKStateAccess::Get(state);
+  const absl::Span<TopKResult> results = PrepareResults(subset.size(), k, s);
+  if (results.empty()) return results;
+  ResetManyToManyTopKState(subset.size(), k, subset.size(),
+                           std::numeric_limits<float>::max(),
+                           initial_thresholds, s);
+  HWY_DYNAMIC_DISPATCH(ManyToManyTurboQuantSymmetricTopKImpl)(points, subset,
+                                                              s);
+  FinalizeManyToManyTopK(s, results);
+  return results;
 }
 
 }  // namespace ginger

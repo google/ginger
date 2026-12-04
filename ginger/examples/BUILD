@@ -55,6 +55,7 @@ cc_binary(
     name = "pipnn_knn_example",
     srcs = ["pipnn_knn_example.cc"],
     deps = [
+        "//ginger:config_recommender",
         "//ginger:dataset",
         "//ginger:types",
         "//ginger/pipnn:config_cc_proto",
@@ -69,6 +70,5 @@ cc_binary(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_macros",
         "@abseil-cpp//absl/types:span",
-        "@protobuf",
     ],
 )

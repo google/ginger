@@ -47,8 +47,8 @@ namespace ginger {
 // - Dataset: A full-precision dataset, a quantized dataset, or both.
 // - Index: A pre-built index or a configuration to build one.
 //
-// This is a single-use builder. Calling `Build()` consumes internal state. It
-// must not be called more than once on the same builder instance.
+// The builder is single-use and not thread-safe: call `Build()` at most once,
+// as it consumes internal state, and do not call methods concurrently.
 //
 // Example usage:
 //
@@ -269,7 +269,12 @@ class GingerSearcherBuilder {
   //
   // Returns:
   //   - A `GingerSearcher` instance if the build process is successful.
-  //   - A `absl::InvalidArgumentError` if any precondition is violated.
+  //   - `absl::InvalidArgumentError` if a precondition is violated, the
+  //     configuration is invalid, or the attached float dataset does not match
+  //     the dataset a loaded index was built from.
+  //   - `absl::FailedPreconditionError` if `Build()` was already called.
+  //   - `absl::CancelledError` if the cancellation check returned true during
+  //     index construction.
   absl::StatusOr<std::unique_ptr<GingerSearcher>> Build(
       BuildStats* stats = nullptr);
 
@@ -310,6 +315,15 @@ class GingerSearcherBuilder {
   bool WillReorder() const;
   bool WillCompressGraph() const;
   std::vector<GingerNodeId> ComputeInverseReordering() const;
+  GingerNodeId NumPoints() const {
+    return dataset_ != nullptr ? dataset_->size()
+                               : quantized_dataset_->num_datapoints();
+  }
+  int SourceDimensionality() const {
+    if (dataset_ != nullptr) return dataset_->dimensionality();
+    if (projection_ != nullptr) return projection_->input_dim();
+    return quantized_dataset_->dimensionality();
+  }
 
   void DropQuantizedDataset();
 

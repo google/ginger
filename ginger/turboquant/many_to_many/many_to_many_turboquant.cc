@@ -28,6 +28,9 @@
 //   L2 DB sub-block (~192 KB) — a chunk of the L3 block sized so that the
 //                     score buffer (kMq × db_sub_block floats) stays
 //                     L2-resident.
+//
+// Symmetric all-pairs mode uses equal query and DB tiles and keeps the scores
+// of a whole tile plus their transpose; see ManyToManyLoop.
 #include "ginger/turboquant/many_to_many/many_to_many_turboquant.h"
 
 #include <algorithm>
@@ -135,6 +138,36 @@ struct L3BlockView {
   const float* sqr_norms;  // nullptr when metric is dot product.
 };
 
+// Transposes a 4x4 float block from `src` into `dst`.
+HWY_INLINE void Transpose4x4Block(const float* HWY_RESTRICT src,
+                                  size_t src_stride, float* HWY_RESTRICT dst,
+                                  size_t dst_stride) {
+#if HWY_TARGET == HWY_SCALAR
+  for (size_t r = 0; r < 4; ++r)
+    for (size_t c = 0; c < 4; ++c)
+      dst[c * dst_stride + r] = src[r * src_stride + c];
+#else
+  const hn::FixedTag<float, 4> d4;
+  const hn::FixedTag<uint64_t, 2> du64_2;
+  const auto r0 = hn::LoadU(d4, src + 0 * src_stride);
+  const auto r1 = hn::LoadU(d4, src + 1 * src_stride);
+  const auto r2 = hn::LoadU(d4, src + 2 * src_stride);
+  const auto r3 = hn::LoadU(d4, src + 3 * src_stride);
+  const auto t0 = hn::BitCast(du64_2, hn::InterleaveLower(d4, r0, r1));
+  const auto t1 = hn::BitCast(du64_2, hn::InterleaveUpper(d4, r0, r1));
+  const auto t2 = hn::BitCast(du64_2, hn::InterleaveLower(d4, r2, r3));
+  const auto t3 = hn::BitCast(du64_2, hn::InterleaveUpper(d4, r2, r3));
+  hn::StoreU(hn::BitCast(d4, hn::InterleaveLower(du64_2, t0, t2)), d4,
+             dst + 0 * dst_stride);
+  hn::StoreU(hn::BitCast(d4, hn::InterleaveUpper(du64_2, t0, t2)), d4,
+             dst + 1 * dst_stride);
+  hn::StoreU(hn::BitCast(d4, hn::InterleaveLower(du64_2, t1, t3)), d4,
+             dst + 2 * dst_stride);
+  hn::StoreU(hn::BitCast(d4, hn::InterleaveUpper(du64_2, t1, t3)), d4,
+             dst + 3 * dst_stride);
+#endif
+}
+
 // Scores already-decoded queries against already-materialized panels and
 // streams results via the callback. Operates on one L2 sub-block at a time.
 // See the README for the panel memory layout.
@@ -171,7 +204,7 @@ void ScoreQueriesAgainstPanels(const DecodedQueryView& dq, size_t num_queries,
   RunQueryLoop<kMq>(
       dq, num_queries, num_panels, total_tiles,
       db_sub_block.norm_scaling_factors, db_sub_block.sqr_norms,
-      /*lower_triangle=*/false, panel_ptr,
+      /*upper_triangle=*/false, panel_ptr,
       // init_batch: no-op (QueryBatch already populated by DecodedQueryView
       // overload)
       [](size_t /*q_start*/, size_t /*num_active*/,
@@ -200,6 +233,76 @@ void ScoreQueriesAgainstPanels(const DecodedQueryView& dq, size_t num_queries,
       });
 }
 
+// Scores one tile of the symmetric all-pairs mode. The tile is either on the
+// diagonal (`q_offset == db_start`), where only pairs with query index below DB
+// index are scored, or entirely above it. Stores the scores of the tile in
+// `score_buf`, transposes them into `transposed_buf` (with row stride
+// `qb_stride`), and passes each score to `callback` for both of its points.
+// The other parameters are as in `ScoreQueriesAgainstPanels`.
+void ScoreSymmetricTile(const DecodedQueryView& dq, size_t num_queries,
+                        const L3BlockView& db_sub_block, size_t num_panels,
+                        size_t num_db_points, size_t total_tiles,
+                        size_t panel_bytes, size_t db_start, size_t q_offset,
+                        float* HWY_RESTRICT score_buf, size_t score_stride,
+                        float* HWY_RESTRICT transposed_buf, size_t qb_stride,
+                        ManyToManyCallback callback) {
+  using Float = hn::ScalableTag<float>;
+  const Float df;
+
+  ABSL_DCHECK(q_offset == db_start || q_offset + num_queries <= db_start);
+  const bool diagonal = q_offset == db_start;
+  if (diagonal) num_queries = std::min(num_queries, num_db_points - 1);
+
+  auto panel_ptr = [panels = db_sub_block.panels,
+                    panel_bytes](size_t p) -> const uint8_t* {
+    return panels + p * panel_bytes;
+  };
+
+  RunQueryLoop<kMq>(
+      dq, num_queries, num_panels, total_tiles,
+      db_sub_block.norm_scaling_factors, db_sub_block.sqr_norms,
+      /*upper_triangle=*/diagonal, panel_ptr,
+      [](size_t /*q_start*/, size_t /*num_active*/,
+         const QueryBatch<kMq>& /*qb*/) {},
+      // score_consumer: store the whole tile to score_buf
+      [&](auto scores_accessor, size_t q_start, size_t num_active,
+          size_t panel_base) HWY_ATTR {
+        ForIndex<kMq>([&](auto q_idx) HWY_ATTR {
+          constexpr size_t q = decltype(q_idx)::value;
+          if (q < num_active) {
+            hn::StoreU(scores_accessor(q_idx), df,
+                       score_buf + (q_start + q) * score_stride + panel_base);
+          }
+        });
+      },
+      [](size_t /*q_start*/, const QueryBatch<kMq>& /*qb*/) {});
+
+  for (size_t d0 = 0; d0 < num_db_points; d0 += 4) {
+    // On the diagonal, only blocks up to the one starting at query d0 hold
+    // scored pairs.
+    const size_t q_end = diagonal ? std::min(num_queries, d0 + 1) : num_queries;
+    for (size_t q0 = 0; q0 < q_end; q0 += 4) {
+      Transpose4x4Block(score_buf + q0 * score_stride + d0, score_stride,
+                        transposed_buf + d0 * qb_stride + q0, qb_stride);
+    }
+  }
+  // Emit the DB-side slices (peers < d), then the query-side ones (peers > q).
+  for (size_t d = 0; d < num_db_points; ++d) {
+    const size_t count = diagonal ? std::min(num_queries, d) : num_queries;
+    if (count == 0) continue;
+    callback(db_start + d,
+             absl::MakeConstSpan(transposed_buf + d * qb_stride, count),
+             q_offset);
+  }
+  for (size_t q = 0; q < num_queries; ++q) {
+    const size_t first_d = diagonal ? q + 1 : 0;
+    callback(q_offset + q,
+             absl::MakeConstSpan(score_buf + q * score_stride + first_d,
+                                 num_db_points - first_d),
+             db_start + first_d);
+  }
+}
+
 // ---- Unified cache-tiled main loop -----------------------------------------
 
 // Main loop shared by both data paths. The caller supplies a
@@ -226,7 +329,7 @@ using PrepareL3Block =
 void ManyToManyLoop(const TurboQuantDatasetSoA& queries,
                     IndexSubset query_subset, size_t num_db,
                     size_t points_per_panel, size_t panel_bytes,
-                    size_t total_tiles, bool is_l2,
+                    size_t total_tiles, bool is_l2, bool symmetric,
                     PrepareL3Block prepare_l3_block,
                     ManyToManyCallback callback,
                     ManyToManyTurboQuantWorkspace& workspace) {
@@ -237,6 +340,20 @@ void ManyToManyLoop(const TurboQuantDatasetSoA& queries,
   size_t db_batch_l3 = NumDbPointsInL3Cache(panel_bytes, points_per_panel);
   size_t db_sub_batch = NumDbPointsInL2Cache(panel_bytes, points_per_panel);
   size_t query_batch = NumQueriesInL2Cache(decoded_dim);
+  if (symmetric) {
+    // Use equal, L3-aligned query and DB tiles so that each diagonal tile
+    // starts at the same query and DB index and can use `upper_triangle`.
+    // Tiles are capped at 240 points so that score_buf and its transpose
+    // (about 530 KB together) stay within a server L2 of 1 MB or more.
+    const size_t tile =
+        std::max(points_per_panel,
+                 std::min(std::min(db_sub_batch, query_batch), size_t{240}) /
+                     points_per_panel * points_per_panel);  // NOMUTANTS
+    db_sub_batch = tile;
+    query_batch = tile;
+    // NOMUTANTS -- only matters for inputs larger than one L3 block.
+    db_batch_l3 = std::max(tile, db_batch_l3 / tile * tile);
+  }
   const size_t actual_db_batch_l3 = std::min(db_batch_l3, num_db);
 
   // Query decode buffers — filled once per L2 query batch (Loop 2), reused
@@ -263,12 +380,28 @@ void ManyToManyLoop(const TurboQuantDatasetSoA& queries,
   // unaligned `StoreU` operations that write full vector widths, overwriting
   // trailing elements with garbage. NOMUTANTS -- exact buffer size is correct
   // by construction.
+  //
+  // In symmetric mode, `score_buf` instead holds the full query tile followed
+  // by its transpose, with slack for 4x4 transpose blocks and an odd number of
+  // cache lines per row to avoid L1D aliasing.
+  const size_t lanes = hn::Lanes(hn::ScalableTag<int32_t>());
   const size_t score_stride =
-      hwy::RoundUpTo(db_sub_batch, hn::Lanes(hn::ScalableTag<int32_t>()));
-  const size_t score_buf_size = kMq * score_stride;  // NOMUTANTS
+      symmetric
+          ? (hwy::RoundUpTo(db_sub_batch + 4, std::max<size_t>(lanes, 16)) |
+             size_t{16})
+          : hwy::RoundUpTo(db_sub_batch, lanes);
+  const size_t qb_stride =
+      symmetric ? (hwy::RoundUpTo(query_batch + 4, size_t{16}) | size_t{16})
+                : 0;
+  const size_t score_tile_floats =
+      (symmetric ? (query_batch + 4) : kMq) * score_stride;  // NOMUTANTS
+  const size_t score_buf_size =
+      score_tile_floats + (symmetric ? (db_sub_batch + 4) * qb_stride : 0);
   if (workspace.score_buf.size() < score_buf_size) {
     workspace.score_buf.resize(score_buf_size);
   }
+  float* const transposed_buf =
+      symmetric ? workspace.score_buf.data() + score_tile_floats : nullptr;
 
   // --- Loop 1: L3-tiled DB outer loop ---
   for (size_t db_L3 = 0; db_L3 < num_db; db_L3 += actual_db_batch_l3) {
@@ -279,8 +412,9 @@ void ManyToManyLoop(const TurboQuantDatasetSoA& queries,
     const L3BlockView block = prepare_l3_block(db_L3, nb_L3);
 
     // --- Loop 2: L2-tiled query loop ---
-    for (size_t q_start = 0; q_start < num_queries; q_start += query_batch) {
-      const size_t qb = std::min(query_batch, num_queries - q_start);
+    const size_t max_queries = symmetric ? (db_L3 + nb_L3 - 1) : num_queries;
+    for (size_t q_start = 0; q_start < max_queries; q_start += query_batch) {
+      const size_t qb = std::min(query_batch, max_queries - q_start);
 
       // Decode queries for this batch.
       const DecodedQueryView dq = DecodeQueriesAndMetadata(
@@ -291,8 +425,10 @@ void ManyToManyLoop(const TurboQuantDatasetSoA& queries,
           absl::MakeSpan(workspace.q_sqr_norms).first(is_l2 ? qb : 0));
 
       // --- Loop 3: L2-tiled DB sub-block loop ---
-
-      for (size_t db_sub = 0; db_sub < nb_L3; db_sub += db_sub_batch) {
+      const size_t first_db_sub =
+          (symmetric && q_start > db_L3) ? q_start - db_L3 : 0;
+      for (size_t db_sub = first_db_sub; db_sub < nb_L3;
+           db_sub += db_sub_batch) {
         const size_t nb_sub = std::min(db_sub_batch, nb_L3 - db_sub);
         const size_t sub_panel_start = db_sub / points_per_panel;
         const size_t num_sub_panels = hwy::DivCeil(nb_sub, points_per_panel);
@@ -302,10 +438,18 @@ void ManyToManyLoop(const TurboQuantDatasetSoA& queries,
             .norm_scaling_factors = block.norm_scaling_factors + db_sub,
             .sqr_norms = is_l2 ? block.sqr_norms + db_sub : nullptr};
 
-        ScoreQueriesAgainstPanels(
-            dq, qb, sub_block, num_sub_panels, nb_sub, total_tiles, panel_bytes,
-            db_L3 + db_sub, /*q_offset=*/q_start, workspace.score_buf.data(),
-            score_stride, callback);
+        if (symmetric) {
+          ScoreSymmetricTile(dq, qb, sub_block, num_sub_panels, nb_sub,
+                             total_tiles, panel_bytes, db_L3 + db_sub,
+                             /*q_offset=*/q_start, workspace.score_buf.data(),
+                             score_stride, transposed_buf, qb_stride, callback);
+        } else {
+          ScoreQueriesAgainstPanels(dq, qb, sub_block, num_sub_panels, nb_sub,
+                                    total_tiles, panel_bytes, db_L3 + db_sub,
+                                    /*q_offset=*/q_start,
+                                    workspace.score_buf.data(), score_stride,
+                                    callback);
+        }
       }
     }
   }
@@ -318,7 +462,7 @@ void ManyToManyLoop(const TurboQuantDatasetSoA& queries,
 void ManyToManyTurboQuantImpl(const TurboQuantDatasetSoA& queries,
                               const TurboQuantDatasetSoA& database,
                               IndexSubset query_subset, IndexSubset db_subset,
-                              ManyToManyCallback callback,
+                              bool symmetric, ManyToManyCallback callback,
                               ManyToManyTurboQuantWorkspace& workspace) {
   const size_t points_per_panel = DbPanelNumPoints();
   const size_t panel_bytes = DbPanelBytes(database);
@@ -349,7 +493,7 @@ void ManyToManyTurboQuantImpl(const TurboQuantDatasetSoA& queries,
 
   ManyToManyLoop(
       queries, query_subset, num_db, points_per_panel, panel_bytes, total_tiles,
-      is_l2,
+      is_l2, symmetric,
       /*prepare_l3_block=*/
       [&](size_t db_L3, size_t nb_L3) -> L3BlockView {
         const size_t np = hwy::DivCeil(nb_L3, points_per_panel);
@@ -401,7 +545,7 @@ void ManyToManyPreTransposedImpl(const TurboQuantDatasetSoA& queries,
 
   ManyToManyLoop(
       queries, query_subset, database.num_points, database.points_per_panel,
-      database.panel_bytes, database.total_tiles, is_l2,
+      database.panel_bytes, database.total_tiles, is_l2, /*symmetric=*/false,
       /*prepare_l3_block=*/
       [&](size_t db_L3, size_t /*nb_L3*/) -> L3BlockView {
         const size_t start = db_L3 / database.points_per_panel;
@@ -436,7 +580,8 @@ void ManyToManyTurboQuant(const TurboQuantDatasetSoA& queries,
   ABSL_CHECK_EQ(queries.dimensionality(), database.dimensionality());
   ABSL_CHECK(queries.metric() == database.metric());
   HWY_DYNAMIC_DISPATCH(ManyToManyTurboQuantImpl)(
-      queries, database, query_subset, db_subset, callback, workspace);
+      queries, database, query_subset, db_subset, /*symmetric=*/false, callback,
+      workspace);
 }
 
 void ManyToManyTurboQuant(const TurboQuantDatasetSoA& queries,
@@ -469,6 +614,15 @@ void ManyToManyTurboQuant(const TurboQuantDatasetSoA& queries,
                           ManyToManyCallback callback) {
   ManyToManyTurboQuantWorkspace workspace;
   ManyToManyTurboQuant(queries, database, query_subset, callback, workspace);
+}
+
+void ManyToManyTurboQuantSymmetric(const TurboQuantDatasetSoA& points,
+                                   IndexSubset subset,
+                                   ManyToManyCallback callback,
+                                   ManyToManyTurboQuantWorkspace& workspace) {
+  if (subset.size() <= 1) return;
+  HWY_DYNAMIC_DISPATCH(ManyToManyTurboQuantImpl)(
+      points, points, subset, subset, /*symmetric=*/true, callback, workspace);
 }
 
 }  // namespace ginger

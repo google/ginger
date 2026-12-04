@@ -32,16 +32,18 @@ void DequantizeToRotatedSpace4BitOnly(int dimensionality,
                                       absl::Span<float> output);
 
 // Dequantizes the given quantized data to the rotated space using 4+k bit
-// quantization.
+// quantization (non-uniform inner codebook by default, or the uniform-grid
+// inner codebook when `uniform_inner_grid` is true).
 // - `output` must have `dimensionality` size.
 void DequantizeToRotatedSpace4PlusKBit(
     int dimensionality, absl::Span<const uint8_t> quantized_data,
     absl::Span<const uint8_t> extra_precision_data, int extra_bits_per_dim,
-    float norm_scaling_factor_4plusk, absl::Span<float> output);
+    float norm_scaling_factor_4plusk, absl::Span<float> output,
+    bool uniform_inner_grid = false);
 
 // Dequantizes `datapoint` to the rotated space, using 4+k bits when
-// `extra_bits_per_dim > 0` and 4 bits otherwise. Handles 3-bit prefix
-// datapoints.
+// `extra_bits_per_dim > 0` and 4 bits otherwise. Handles 3-bit prefix and
+// uniform-grid datapoints.
 // - `output` must have `dimensionality` size.
 void DequantizeToRotatedSpace(size_t dimensionality, int extra_bits_per_dim,
                               const TurboQuantBasePointView& datapoint,

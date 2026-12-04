@@ -24,6 +24,8 @@ cc_library(
     deps = [
         "//ginger:searcher_cc_proto",
         "@abseil-cpp//absl/log:absl_log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
     ],
 )
 

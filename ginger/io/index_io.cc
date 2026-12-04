@@ -14,9 +14,11 @@
 
 #include "ginger/io/index_io.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -103,6 +105,208 @@ constexpr absl::string_view kSearcherHeader = "ginger_searcher.header.pbtxt";
 constexpr absl::string_view kSearcherInverseReordering =
     "ginger_searcher.inverse_reordering";
 
+absl::Status ValidateFlatGraph(const FlatGraph& graph) {
+  return parallel_for_with_status(
+      0, graph.NumNodes(), [&](size_t u) -> absl::Status {
+        const GingerNodeId degree = graph.Degree(u);
+        if (degree < 0 || degree > graph.MaxDegree()) {
+          return absl::DataLossError(
+              absl::StrCat("Node ", u, " has degree ", degree,
+                           ", but max_degree is ", graph.MaxDegree(), "."));
+        }
+        for (const GingerNodeId v : graph.Neighbors(u)) {
+          if (v < 0 || v >= graph.NumNodes()) {
+            return absl::DataLossError(absl::StrCat(
+                "Node ", u, " has neighbor ", v, ", but the graph has ",
+                graph.NumNodes(), " nodes."));
+          }
+        }
+        return absl::OkStatus();
+      });
+}
+
+absl::Status ValidateCompressedGraphHeader(
+    const CompressedGraphHeader& header) {
+  if (header.num_nodes() < 0 || header.num_arcs() < 0 ||
+      header.num_compressed_bytes() < 0) {
+    return absl::InvalidArgumentError(
+        "num_nodes, num_arcs, and num_compressed_bytes must be non-negative");
+  }
+  if (header.num_nodes() > std::numeric_limits<GingerNodeId>::max()) {
+    return absl::DataLossError(absl::StrCat(
+        "Compressed graph num_nodes ", header.num_nodes(), " exceeds max ",
+        std::numeric_limits<GingerNodeId>::max(), "."));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateCompressedGraphOffsets(absl::Span<const int64_t> offsets,
+                                            int64_t num_compressed_bytes) {
+  if (offsets.front() != 0 || offsets.back() > num_compressed_bytes) {
+    return absl::DataLossError(
+        "Compressed graph offsets must start at 0 and end within the "
+        "compressed targets.");
+  }
+  for (size_t u = 0; u + 1 < offsets.size(); ++u) {
+    if (offsets[u] > offsets[u + 1]) {
+      return absl::DataLossError(
+          absl::StrCat("Compressed graph offsets decrease at node ", u, "."));
+    }
+  }
+  return absl::OkStatus();
+}
+
+template <typename Config>
+absl::Status ValidateCompressedGraphNodes(
+    const CompressedCSRGraph<Config>& graph, int64_t num_nodes,
+    int64_t expected_num_arcs) {
+  constexpr size_t kValidationBlockSize = 4096;
+  const size_t total_nodes = static_cast<size_t>(num_nodes);
+  const size_t num_blocks =
+      (total_nodes + kValidationBlockSize - 1) / kValidationBlockSize;
+  std::vector<int64_t> block_arcs(num_blocks, 0);
+  ABSL_RETURN_IF_ERROR(parallel_for_with_status(
+      size_t{0}, num_blocks, [&](size_t block) -> absl::Status {
+        const size_t start = block * kValidationBlockSize;
+        const size_t end = std::min(start + kValidationBlockSize, total_nodes);
+        int64_t local_arcs = 0;
+        for (size_t u = start; u < end; ++u) {
+          const GingerNodeId node_id = static_cast<GingerNodeId>(u);
+          ABSL_ASSIGN_OR_RETURN(const GingerNodeId degree,
+                                graph.ValidateNode(node_id));
+          local_arcs += degree;
+        }
+        block_arcs[block] = local_arcs;
+        return absl::OkStatus();
+      }));
+  int64_t decoded_arcs = 0;
+  for (const int64_t arcs : block_arcs) {
+    decoded_arcs += arcs;
+  }
+  if (decoded_arcs != expected_num_arcs) {
+    return absl::DataLossError(absl::StrCat(
+        "Compressed graph header num_arcs (", expected_num_arcs,
+        ") does not match sum of node degrees (", decoded_arcs, ")."));
+  }
+  return absl::OkStatus();
+}
+
+struct ParsedQuantizedHeader {
+  TurboQuantDistanceMetric metric;
+  ScalingStorageMode scaling_mode;
+  size_t point_size = 0;
+  int bits_per_dim = 0;
+  int quantization_bits = 4;
+  bool has_3bit_prefix = false;
+};
+
+absl::StatusOr<ParsedQuantizedHeader> ParseAndValidateQuantizedHeader(
+    const QuantizedDatasetHeader& header, const GingerSearcherConfig& config) {
+  if (header.num_datapoints() <= 0) {
+    return absl::InvalidArgumentError("Number of datapoints is <= 0");
+  }
+  if (header.dimensionality() <= 0) {
+    return absl::InvalidArgumentError("Dimensionality is <= 0");
+  }
+  if (header.serialized_point_size() <= 0) {
+    return absl::InvalidArgumentError("Serialized point size is <= 0");
+  }
+
+  ParsedQuantizedHeader parsed;
+  parsed.point_size = header.serialized_point_size();
+  switch (header.metric()) {
+    case QuantizedDatasetHeader::SQUARED_L2:
+      parsed.metric = TurboQuantDistanceMetric::kSquaredL2Distance;
+      break;
+    case QuantizedDatasetHeader::DEFAULT_DOT_PRODUCT:
+      parsed.metric = TurboQuantDistanceMetric::kDotProductDistance;
+      break;
+    default:
+      return absl::InvalidArgumentError(
+          absl::StrCat("Unknown distance metric: ", header.metric()));
+  }
+
+  if (header.turboslice_dimensionality() < 0 ||
+      header.turboslice_dimensionality() > header.dimensionality()) {
+    return absl::DataLossError(absl::StrCat(
+        "turboslice_dimensionality is ", header.turboslice_dimensionality(),
+        ", but must be in [0, ", header.dimensionality(), "]."));
+  }
+
+  if (header.quantization_bits() > 0) {
+    parsed.quantization_bits = header.quantization_bits();
+    parsed.bits_per_dim = header.quantization_bits() - 4;
+  }
+
+  const TurboQuantConfig& tq_config = config.turbo_quant();
+  switch (header.scaling_storage_mode()) {
+    case TurboQuantConfig::SCALING_SEPARATE_ARRAY:
+      parsed.scaling_mode = ScalingStorageMode::kSeparateArray;
+      break;
+    case TurboQuantConfig::SCALING_ROW_TAIL:
+      parsed.scaling_mode = ScalingStorageMode::kRowTail;
+      break;
+    case TurboQuantConfig::SCALING_IN_THREE_BIT_PREFIX:
+      parsed.scaling_mode = ScalingStorageMode::kIn3BitPrefix;
+      break;
+    case TurboQuantConfig::SCALING_STORAGE_MODE_UNSPECIFIED:
+      // Older files do not record the mode and never use the 3-bit prefix.
+      parsed.scaling_mode = RecommendedScalingStorageMode(
+          header.dimensionality(),
+          NormLayoutFor(parsed.metric, header.normalized_datapoints()),
+          tq_config.padding(), /*allow_3bit_prefix=*/false);
+      break;
+    default:
+      return absl::DataLossError(absl::StrCat("Unknown scaling storage mode: ",
+                                              header.scaling_storage_mode()));
+  }
+  parsed.has_3bit_prefix =
+      parsed.scaling_mode == ScalingStorageMode::kIn3BitPrefix;
+
+  // `ParseSerializedTurboQuantPoint` trusts the point size, so check it before
+  // parsing.
+  const size_t expected_point_size =
+      3 * sizeof(float) + (header.dimensionality() + 1) / 2 +
+      GetExtraPrecisionBytes(header.dimensionality(), parsed.bits_per_dim,
+                             parsed.has_3bit_prefix);
+  if (parsed.point_size != expected_point_size) {
+    return absl::DataLossError(absl::StrCat(
+        "Serialized TurboQuant points have ", parsed.point_size,
+        " bytes, but dimensionality ", header.dimensionality(), " with ",
+        4 + parsed.bits_per_dim, " bits per dimension needs ",
+        expected_point_size, " bytes."));
+  }
+  return parsed;
+}
+
+absl::Status ValidateJlDatasetHeader(const JlDatasetHeader& header) {
+  if (header.num_points() < 0 || header.source_dim() <= 0) {
+    return absl::InvalidArgumentError(
+        "num_points must be non-negative and source_dim must be positive");
+  }
+  if (header.jl_dim() <= 0 || header.jl_dim() % 64 != 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "jl_dim must be positive and a multiple of 64, got ", header.jl_dim()));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateSearcherHeader(const GingerSearcherHeader& header,
+                                    bool require_datasets) {
+  if (require_datasets && header.config().has_jl() &&
+      !header.has_jl_dataset()) {
+    return absl::FailedPreconditionError(
+        "Serialized searcher configured with JL filtering is missing JL "
+        "dataset.");
+  }
+  if (header.config().has_pca() && !header.has_pca_projection()) {
+    return absl::FailedPreconditionError(
+        "Serialized searcher configured with PCA projection is missing PCA "
+        "projection.");
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::Status WriteFlatGraph(array_io::Writer& writer, const FlatGraph& graph) {
@@ -127,23 +331,7 @@ absl::StatusOr<FlatGraph> ReadFlatGraph(const array_io::Reader& reader) {
   FlatGraph graph(header.num_nodes(), header.max_degree());
   ABSL_RETURN_IF_ERROR(
       reader.ReadArray<GingerNodeId>(kFlatGraphData, graph.MutableData()));
-  ABSL_RETURN_IF_ERROR(parallel_for_with_status(
-      0, graph.NumNodes(), [&](size_t u) -> absl::Status {
-        const GingerNodeId degree = graph.Degree(u);
-        if (degree < 0 || degree > graph.MaxDegree()) {
-          return absl::DataLossError(
-              absl::StrCat("Node ", u, " has degree ", degree,
-                           ", but max_degree is ", graph.MaxDegree(), "."));
-        }
-        for (const GingerNodeId v : graph.Neighbors(u)) {
-          if (v < 0 || v >= graph.NumNodes()) {
-            return absl::DataLossError(absl::StrCat(
-                "Node ", u, " has neighbor ", v, ", but the graph has ",
-                graph.NumNodes(), " nodes."));
-          }
-        }
-        return absl::OkStatus();
-      }));
+  ABSL_RETURN_IF_ERROR(ValidateFlatGraph(graph));
   return graph;
 }
 
@@ -181,11 +369,7 @@ absl::StatusOr<CompressedCSRGraph<Config>> ReadCompressedGraph(
     const array_io::Reader& reader) {
   CompressedGraphHeader header;
   ABSL_RETURN_IF_ERROR(reader.ReadTextProto(kCompressedGraphHeader, header));
-  if (header.num_nodes() < 0 || header.num_arcs() < 0 ||
-      header.num_compressed_bytes() < 0) {
-    return absl::InvalidArgumentError(
-        "num_nodes, num_arcs, and num_compressed_bytes must be non-negative");
-  }
+  ABSL_RETURN_IF_ERROR(ValidateCompressedGraphHeader(header));
   const int64_t num_nodes = header.num_nodes();
   const int64_t num_arcs = header.num_arcs();
   const int64_t num_compressed_bytes = header.num_compressed_bytes();
@@ -211,20 +395,13 @@ absl::StatusOr<CompressedCSRGraph<Config>> ReadCompressedGraph(
                                          absl::MakeSpan(compressed_targets));
       }));
 
-  // Neighbor lists are not decoded here, so their contents are trusted.
-  if (offsets.front() != 0 || offsets.back() > num_compressed_bytes) {
-    return absl::DataLossError(
-        "Compressed graph offsets must start at 0 and end within the "
-        "compressed targets.");
-  }
-  for (size_t u = 0; u + 1 < offsets.size(); ++u) {
-    if (offsets[u] > offsets[u + 1]) {
-      return absl::DataLossError(
-          absl::StrCat("Compressed graph offsets decrease at node ", u, "."));
-    }
-  }
-  return CompressedCSRGraph<Config>(std::move(offsets),
-                                    std::move(compressed_targets), num_arcs);
+  ABSL_RETURN_IF_ERROR(
+      ValidateCompressedGraphOffsets(offsets, num_compressed_bytes));
+  CompressedCSRGraph<Config> graph(
+      std::move(offsets), std::move(compressed_targets), num_arcs);
+  ABSL_RETURN_IF_ERROR(
+      ValidateCompressedGraphNodes(graph, num_nodes, num_arcs));
+  return graph;
 }
 
 template absl::Status WriteCompressedGraph<CompressedGraphConfig>(
@@ -297,6 +474,7 @@ absl::Status WriteQuantizedDataset(array_io::Writer& writer,
   header.set_random_seed(random_seed);
   header.set_quantization_bits(dataset.quantization_bits());
   header.set_normalized_datapoints(dataset.normalized_datapoints());
+  header.set_uniform_inner_grid(dataset.uniform_inner_grid());
   header.set_turboslice_dimensionality(
       dataset.params().turboslice_dimensionality);
   switch (dataset.scaling_storage_mode()) {
@@ -354,41 +532,14 @@ absl::StatusOr<LoadedQuantizedDataset> ReadQuantizedDatasetAndCodec(
     absl::string_view header_name, absl::string_view data_name) {
   QuantizedDatasetHeader header;
   ABSL_RETURN_IF_ERROR(reader.ReadTextProto(header_name, header));
+  ABSL_ASSIGN_OR_RETURN(const ParsedQuantizedHeader parsed,
+                        ParseAndValidateQuantizedHeader(header, config));
+  ABSL_RETURN_IF_ERROR(
+      reader.CheckEntrySize(data_name, parsed.point_size,
+                            {static_cast<uint64_t>(header.num_datapoints())}));
 
-  if (header.num_datapoints() <= 0) {
-    return absl::InvalidArgumentError("Number of datapoints is <= 0");
-  }
-  if (header.dimensionality() <= 0) {
-    return absl::InvalidArgumentError("Dimensionality is <= 0");
-  }
-  if (header.serialized_point_size() <= 0) {
-    return absl::InvalidArgumentError("Serialized point size is <= 0");
-  }
-  const size_t point_size = header.serialized_point_size();
-  ABSL_RETURN_IF_ERROR(reader.CheckEntrySize(
-      data_name, point_size, {static_cast<uint64_t>(header.num_datapoints())}));
-
-  TurboQuantDistanceMetric metric;
-  switch (header.metric()) {
-    case QuantizedDatasetHeader::SQUARED_L2:
-      metric = TurboQuantDistanceMetric::kSquaredL2Distance;
-      break;
-    case QuantizedDatasetHeader::DEFAULT_DOT_PRODUCT:
-      metric = TurboQuantDistanceMetric::kDotProductDistance;
-      break;
-    default:
-      return absl::InvalidArgumentError(
-          absl::StrCat("Unknown distance metric: ", header.metric()));
-  }
-
-  if (header.turboslice_dimensionality() < 0 ||
-      header.turboslice_dimensionality() > header.dimensionality()) {
-    return absl::DataLossError(absl::StrCat(
-        "turboslice_dimensionality is ", header.turboslice_dimensionality(),
-        ", but must be in [0, ", header.dimensionality(), "]."));
-  }
   auto quantizer = std::make_shared<const TurboQuantCodec>(
-      header.dimensionality(), header.random_seed(), metric,
+      header.dimensionality(), header.random_seed(), parsed.metric,
       header.turboslice_dimensionality());
 
   std::vector<float> turboslice_scales;
@@ -398,71 +549,25 @@ absl::StatusOr<LoadedQuantizedDataset> ReadQuantizedDatasetAndCodec(
         TurboSliceScalesName(data_name), absl::MakeSpan(turboslice_scales)));
   }
 
-  int bits_per_dim = 0;
-  int quantization_bits_for_create = 4;
-  if (header.quantization_bits() > 0) {
-    quantization_bits_for_create = header.quantization_bits();
-    bits_per_dim = header.quantization_bits() - 4;
-  }
-
-  const TurboQuantConfig& tq_config = config.turbo_quant();
-  ScalingStorageMode scaling_mode;
-  switch (header.scaling_storage_mode()) {
-    case TurboQuantConfig::SCALING_SEPARATE_ARRAY:
-      scaling_mode = ScalingStorageMode::kSeparateArray;
-      break;
-    case TurboQuantConfig::SCALING_ROW_TAIL:
-      scaling_mode = ScalingStorageMode::kRowTail;
-      break;
-    case TurboQuantConfig::SCALING_IN_THREE_BIT_PREFIX:
-      scaling_mode = ScalingStorageMode::kIn3BitPrefix;
-      break;
-    case TurboQuantConfig::SCALING_STORAGE_MODE_UNSPECIFIED:
-      // Older files do not record the mode and never use the 3-bit prefix.
-      scaling_mode = RecommendedScalingStorageMode(
-          header.dimensionality(),
-          NormLayoutFor(metric, header.normalized_datapoints()),
-          tq_config.padding(), /*allow_3bit_prefix=*/false);
-      break;
-    default:
-      return absl::DataLossError(absl::StrCat("Unknown scaling storage mode: ",
-                                              header.scaling_storage_mode()));
-  }
-  const bool has_3bit_prefix =
-      scaling_mode == ScalingStorageMode::kIn3BitPrefix;
-
-  // `ParseSerializedTurboQuantPoint` trusts the point size, so check it before
-  // parsing.
-  const size_t expected_point_size =
-      3 * sizeof(float) + (header.dimensionality() + 1) / 2 +
-      GetExtraPrecisionBytes(header.dimensionality(), bits_per_dim,
-                             has_3bit_prefix);
-  if (point_size != expected_point_size) {
-    return absl::DataLossError(
-        absl::StrCat("Serialized TurboQuant points have ", point_size,
-                     " bytes, but dimensionality ", header.dimensionality(),
-                     " with ", 4 + bits_per_dim, " bits per dimension needs ",
-                     expected_point_size, " bytes."));
-  }
-
   ABSL_ASSIGN_OR_RETURN(
       auto dataset,
       TurboQuantDatasetSoA::Create(
           *quantizer, header.num_datapoints(),
           TurboQuantDatasetOptions{
-              .pad_to_cache_line_size = tq_config.padding(),
-              .quantization_bits = quantization_bits_for_create,
-              .store_query_byte_sums = false,
+              .pad_to_cache_line_size = config.turbo_quant().padding(),
+              .quantization_bits = parsed.quantization_bits,
               .normalized_datapoints = header.normalized_datapoints(),
-              .scaling_storage_mode = scaling_mode}));
+              .scaling_storage_mode = parsed.scaling_mode,
+              .uniform_inner_grid = header.uniform_inner_grid()}));
 
   ABSL_RETURN_IF_ERROR(reader.ReadRecords(
-      data_name, dataset.num_datapoints(), point_size,
+      data_name, dataset.num_datapoints(), parsed.point_size,
       [&](size_t begin, size_t end, absl::string_view bytes) -> absl::Status {
         for (size_t i = begin; i < end; ++i) {
           TurboQuantBasePointView view = ParseSerializedTurboQuantPoint(
-              bytes.substr((i - begin) * point_size, point_size), bits_per_dim,
-              has_3bit_prefix);
+              bytes.substr((i - begin) * parsed.point_size, parsed.point_size),
+              parsed.bits_per_dim, parsed.has_3bit_prefix);
+          view.uniform_inner_grid = header.uniform_inner_grid();
           if (!turboslice_scales.empty()) {
             view.norm_scaling_factor_turboslice = turboslice_scales[i];
           }
@@ -491,15 +596,7 @@ absl::StatusOr<std::unique_ptr<JlDataset>> ReadJlDataset(
     const array_io::Reader& reader) {
   JlDatasetHeader header;
   ABSL_RETURN_IF_ERROR(reader.ReadTextProto(kJlDatasetHeader, header));
-
-  if (header.num_points() < 0 || header.source_dim() <= 0) {
-    return absl::InvalidArgumentError(
-        "num_points must be non-negative and source_dim must be positive");
-  }
-  if (header.jl_dim() <= 0 || header.jl_dim() % 64 != 0) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "jl_dim must be positive and a multiple of 64, got ", header.jl_dim()));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateJlDatasetHeader(header));
 
   const size_t words_per_point = static_cast<size_t>(header.jl_dim()) / 64;
   ABSL_RETURN_IF_ERROR(reader.CheckArraySize<uint64_t>(
@@ -706,18 +803,7 @@ absl::StatusOr<GingerSearcherBuilder> ReadSearcherBuilder(
     const array_io::Reader& reader, bool require_datasets) {
   GingerSearcherHeader header;
   ABSL_RETURN_IF_ERROR(reader.ReadTextProto(kSearcherHeader, header));
-
-  if (require_datasets && header.config().has_jl() &&
-      !header.has_jl_dataset()) {
-    return absl::FailedPreconditionError(
-        "Serialized searcher configured with JL filtering is missing JL "
-        "dataset.");
-  }
-  if (header.config().has_pca() && !header.has_pca_projection()) {
-    return absl::FailedPreconditionError(
-        "Serialized searcher configured with PCA projection is missing PCA "
-        "projection.");
-  }
+  ABSL_RETURN_IF_ERROR(ValidateSearcherHeader(header, require_datasets));
 
   std::shared_ptr<SpanDataset> float_dataset;
   std::shared_ptr<TurboQuantDatasetSoA> quantized_dataset;

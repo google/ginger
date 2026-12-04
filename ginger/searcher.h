@@ -38,8 +38,8 @@
 #include "ginger/turboquant/layout/dataset_soa.h"
 #include "ginger/types.h"
 
-// A static approximate nearest neighbor search index that supports L2 and dot
-// product distances.
+// A static approximate nearest neighbor search index that supports squared L2
+// and dot product distances.
 //
 // This index is used to efficiently retrieve the top-k nearest neighbors for
 // vector queries against large-scale datasets. It navigates an underlying
@@ -50,6 +50,10 @@
 // accelerate queries on high-dimensional datasets, the searcher also supports
 // dimensionality reduction via PCA as well as two-stage candidate filtering
 // using JL projections or TurboSlice.
+//
+// All methods of `GingerSearcher` are safe to call from multiple threads. The
+// searcher is immutable after construction, so moving or destroying the shared
+// dataset used during the build may corrupt the index.
 //
 // Instances of `GingerSearcher` can be constructed either via the static
 // `GingerSearcher::Create()` method or the `GingerSearcherBuilder` factory.
@@ -98,12 +102,14 @@ class GingerSearcher {
   //   - dataset: The dataset containing vectors to index.
   //   - progress_callback: Optional callback invoked periodically with
   //     `IndexBuildProgress` during long-running index construction steps.
+  //     It is only invoked for Vamana builds. PiPNN builds ignore it.
   //
   // Returns:
   //   - A `std::unique_ptr` to the initialized `GingerSearcher`, or an error
   //     status if the configuration is invalid or index construction fails.
   static absl::StatusOr<std::unique_ptr<GingerSearcher>> Create(
-      const GingerSearcherConfig& config, std::shared_ptr<SpanDataset> dataset,
+      const GingerSearcherConfig& config,
+      std::shared_ptr<const SpanDataset> dataset,
       std::function<void(const IndexBuildProgress&)> progress_callback =
           nullptr);
 
@@ -137,6 +143,17 @@ class GingerSearcher {
   CoordinateType coordinate_type() const {
     if (dataset_ != nullptr) return dataset_->coordinate_type();
     return CoordinateType::kFloat;
+  }
+
+  // Returns the number of TurboQuant extra bits per dimension available for
+  // reranking, or 0 if no quantized dataset with extra bits is present.
+  int turbo_quant_extra_bits() const {
+    const TurboQuantDatasetSoA* extra_bits_dataset =
+        rerank_quantized_dataset_ != nullptr ? rerank_quantized_dataset_.get()
+                                             : quantized_dataset_.get();
+    return extra_bits_dataset != nullptr
+               ? extra_bits_dataset->extra_bits_per_dim()
+               : 0;
   }
 
   // Returns a non-mutable reference to the underlying graph index. Depending on

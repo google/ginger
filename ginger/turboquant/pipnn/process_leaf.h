@@ -17,7 +17,6 @@
 
 #include <cstdint>
 #include <limits>
-#include <vector>
 
 #include "absl/log/absl_check.h"
 #include "absl/types/span.h"
@@ -34,6 +33,9 @@ struct Top2Result {
   float second_best_score = std::numeric_limits<float>::max();
   // Local offsets [0, indices.size()) into the `indices` span passed to
   // ProcessLeafTop2. To map back to global indices, use indices[best_idx].
+  // Scores of +Inf or NaN (e.g., after overflow) are skipped, so `best_idx`
+  // stays -1 if no score remains and `second_best_idx` stays -1 if fewer than
+  // two remain.
   int32_t best_idx = -1;
   int32_t second_best_idx = -1;
 
@@ -77,11 +79,6 @@ struct ProcessLeafWorkspace {
   hwy::AlignedVector<float> db_min2_s;
   hwy::AlignedVector<int32_t> db_min1_idx_s;
   hwy::AlignedVector<int32_t> db_min2_idx_s;
-
-  // Reusable buffers for CSR-like flat storage of edges per leaf in PiPNN
-  // build.
-  std::vector<int32_t> leaf_edge_offsets;
-  std::vector<int32_t> leaf_edge_targets;
 };
 
 // Fused top-2 neighbor selection using lower triangle (symmetric update).

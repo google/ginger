@@ -29,6 +29,7 @@ struct EncodeQueryResult {
   float norm_scaling_factor;
   float unquantized_squared_norm;
   float norm_scaling_factor_turboslice;
+  int32_t query_byte_sum = 0;
 };
 
 // Implementation details of the `TurboQuantCodec` query encoding methods.
@@ -70,11 +71,11 @@ absl::StatusOr<EncodeQueryResult> EncodeTurboSliceQuery(
     size_t turboslice_bytes_per_datapoint,
     const HadamardAndMatrixRotation& rotation);
 
-// Encodes a quantized datapoint as a query vector.
+// Encodes a quantized datapoint as a query vector and returns its byte sum.
 // This is useful to implement symmetric scoring (base against base point)
 // using asymmetric scoring. Notably, this is as efficient as a custom
 // implementation. `encoded_query` must have length `num_bytes_per_query`.
-absl::Status EncodeQuantizedDataPointAsQuery(
+absl::StatusOr<int32_t> EncodeQuantizedDataPointAsQuery(
     absl::Span<const uint8_t> quantized_point, absl::Span<int8_t> encoded_query,
     size_t num_bytes_per_datapoint, size_t num_bytes_per_query,
     size_t dimensionality, bool has_3bit_prefix);

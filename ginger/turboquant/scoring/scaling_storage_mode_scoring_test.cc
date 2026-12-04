@@ -32,6 +32,7 @@
 #include "ginger/turboquant/codebooks/codebooks.h"
 #include "ginger/turboquant/codec/codec.h"
 #include "ginger/turboquant/datapoint/datapoint.h"
+#include "ginger/turboquant/datapoint/encode_datapoint.h"
 #include "ginger/turboquant/layout/dataset_soa.h"
 #include "ginger/turboquant/layout/norm_storage.h"
 #include "ginger/turboquant/query/query.h"
@@ -80,7 +81,6 @@ TurboQuantDatasetSoA Encode(const TurboQuantCodec& tq,
       tq, spans,
       TurboQuantDatasetOptions{.pad_to_cache_line_size = pad_to_cache_line_size,
                                .quantization_bits = quantization_bits,
-                               .store_query_byte_sums = false,
                                .normalized_datapoints = normalized_datapoints,
                                .scaling_storage_mode = mode});
   ABSL_CHECK_OK(bp);
@@ -295,7 +295,6 @@ TEST(ScalingStorageMode3BitPrefixTest, ExtraPrecisionRoundTrip) {
           TurboQuantDatasetOptions{
               .pad_to_cache_line_size = false,
               .quantization_bits = bits,
-              .store_query_byte_sums = false,
               .normalized_datapoints = false,
               .scaling_storage_mode = ScalingStorageMode::kIn3BitPrefix}));
 
@@ -310,7 +309,6 @@ TEST(ScalingStorageMode3BitPrefixTest, ExtraPrecisionRoundTrip) {
           TurboQuantDatasetOptions{
               .pad_to_cache_line_size = false,
               .quantization_bits = bits,
-              .store_query_byte_sums = false,
               .normalized_datapoints = false,
               .scaling_storage_mode = ScalingStorageMode::kIn3BitPrefix}));
   for (size_t i = 0; i < vecs.size(); ++i) {
@@ -360,7 +358,6 @@ TEST(ScalingStorageModeEligibilityTest, CreateRejectsIneligibleDatasets) {
               TurboQuantDatasetOptions{
                   .pad_to_cache_line_size = false,
                   .quantization_bits = quantization_bits,
-                  .store_query_byte_sums = false,
                   .normalized_datapoints = false,
                   .scaling_storage_mode = ScalingStorageMode::kIn3BitPrefix}),
           StatusIs(absl::StatusCode::kInvalidArgument))
@@ -554,7 +551,6 @@ TEST(ScalingStorageModeUpdatePointTest,
           TurboQuantDatasetOptions{
               .pad_to_cache_line_size = false,
               .quantization_bits = 4,
-              .store_query_byte_sums = false,
               .normalized_datapoints = false,
               .scaling_storage_mode = ScalingStorageMode::kIn3BitPrefix}));
   ASSERT_OK_AND_ASSIGN(
@@ -564,7 +560,6 @@ TEST(ScalingStorageModeUpdatePointTest,
           TurboQuantDatasetOptions{
               .pad_to_cache_line_size = false,
               .quantization_bits = 4,
-              .store_query_byte_sums = true,
               .normalized_datapoints = false,
               .scaling_storage_mode = ScalingStorageMode::kSeparateArray}));
 
@@ -583,22 +578,19 @@ TEST(ScalingStorageModeUpdatePointTest,
   for (size_t i = 1; i < vecs.size(); ++i) {
     ASSERT_OK(db_3bit.UpdatePoint(tq, vecs[i], i));
   }
-  ASSERT_OK_AND_ASSIGN(auto q_before_sums,
+  ASSERT_OK_AND_ASSIGN(auto q_from_dp,
                        TurboQuantQuery::CreateFromQuantizedDataPoint(
                            tq, db_3bit.DataPointView(0)));
-  db_3bit.EnableQueryByteSums();
-  ASSERT_OK_AND_ASSIGN(auto q_after_sums,
-                       TurboQuantQuery::CreateFromQuantizedDataPoint(
-                           tq, db_3bit.DataPointView(0)));
-  EXPECT_EQ(q_before_sums.query_byte_sum(), q_after_sums.query_byte_sum());
-  EXPECT_EQ(q_before_sums.query_byte_sum(), dp_3bit.view().query_byte_sum);
+  EXPECT_EQ(q_from_dp.query_byte_sum(),
+            ComputeQueryByteSum(absl::MakeConstSpan(
+                q_from_dp.query_data(), q_from_dp.num_bytes_per_query())));
 
   const auto indices = AllIndices(db_3bit.num_datapoints());
   const auto actual =
-      ScoreSimd(db_3bit, q_after_sums,
+      ScoreSimd(db_3bit, q_from_dp,
                 &TurboQuantDatasetSoA::UnsafeComputeDistances, indices);
   std::vector<float> expected(indices.size());
-  TurboQuantScoringInt8ScalarReference(db_3bit, q_after_sums,
+  TurboQuantScoringInt8ScalarReference(db_3bit, q_from_dp,
                                        absl::MakeSpan(expected), indices);
   EXPECT_THAT(actual, Pointwise(FloatNear(1e-5), expected));
 }
@@ -732,6 +724,131 @@ TEST(TurboSliceQueryTest, DerivedFromFullQueryMatchesFloatEncoding) {
     EXPECT_EQ(derived.query_byte_sum(), expected.query_byte_sum())
         << "ts_dim=" << ts_dim;
   }
+}
+
+TEST(UniformInnerGridScoringTest,
+     MatchesScalarReferenceAndDequantizeAcrossAllBitWidths) {
+  absl::BitGen bitgen;
+  const auto indices = AllIndices(kNumDatapoints);
+  constexpr ScoreFn kScoreFn =
+      &TurboQuantDatasetSoA::UnsafeComputeDistancesExtraPrecision;
+  for (const int bits : {5, 6, 7, 8, 10, 12}) {
+    for (const size_t dim : {64, 70, 128}) {
+      for (const auto [metric, normalized_datapoints] :
+           {std::make_pair(TurboQuantDistanceMetric::kDotProductDistance,
+                           false),
+            std::make_pair(TurboQuantDistanceMetric::kSquaredL2Distance, false),
+            std::make_pair(TurboQuantDistanceMetric::kSquaredL2Distance,
+                           true)}) {
+        SCOPED_TRACE(testing::Message()
+                     << "bits=" << bits << " dim=" << dim
+                     << " metric=" << static_cast<int>(metric)
+                     << " normalized=" << normalized_datapoints);
+        TurboQuantCodec tq(dim, kSeed, metric);
+        const auto vecs =
+            RandomVectors(kNumDatapoints, dim, bitgen, normalized_datapoints);
+        const auto query_vecs =
+            RandomVectors(1, dim, bitgen, normalized_datapoints);
+        ASSERT_OK_AND_ASSIGN(
+            auto query,
+            TurboQuantQuery::Create(tq, query_vecs[0],
+                                    /*enable_higher_precision_scoring=*/true));
+        const std::vector<absl::Span<const float>> spans(vecs.begin(),
+                                                         vecs.end());
+        const auto make_db = [&](ScalingStorageMode mode) {
+          return TurboQuantDatasetSoA::Create(
+              tq, spans,
+              TurboQuantDatasetOptions{
+                  .pad_to_cache_line_size = false,
+                  .quantization_bits = bits,
+                  .normalized_datapoints = normalized_datapoints,
+                  .scaling_storage_mode = mode,
+                  .uniform_inner_grid = true});
+        };
+        ASSERT_OK_AND_ASSIGN(const auto db_separate,
+                             make_db(ScalingStorageMode::kSeparateArray));
+        EXPECT_TRUE(db_separate.uniform_inner_grid());
+        const auto separate_scores =
+            ScoreSimd(db_separate, query, kScoreFn, indices);
+
+        std::vector<float> reference(indices.size());
+        TurboQuantScoringExtraPrecisionScalarReference(
+            db_separate, query, absl::MakeSpan(reference), indices);
+        EXPECT_THAT(separate_scores, Pointwise(FloatNear(1e-4), reference));
+
+        // Verify DequantizeToRotatedSpace matches the scored dot product.
+        std::vector<float> dequantized(dim);
+        db_separate.DequantizeToRotatedSpace(0, absl::MakeSpan(dequantized));
+        float dot = 0.0f;
+        for (size_t d = 0; d < dim; ++d) {
+          dot += dequantized[d] * query.float_query_data()[d];
+        }
+        const float expected_score0 =
+            metric == TurboQuantDistanceMetric::kSquaredL2Distance
+                ? db_separate.DataPointView(0).unquantized_squared_norm +
+                      query.unquantized_squared_norm() - 2.0f * dot
+                : -dot;
+        EXPECT_NEAR(separate_scores[0], expected_score0, 1e-4);
+
+        for (const ScalingStorageMode mode :
+             {ScalingStorageMode::kRowTail,
+              ScalingStorageMode::kIn3BitPrefix}) {
+          if (mode == ScalingStorageMode::kIn3BitPrefix &&
+              NormLayoutFor(metric, normalized_datapoints) !=
+                  NormLayout::kScalingOnly) {
+            continue;
+          }
+          ASSERT_OK_AND_ASSIGN(const auto db, make_db(mode));
+          const auto actual = ScoreSimd(db, query, kScoreFn, indices);
+          EXPECT_THAT(actual, Pointwise(FloatEq(), separate_scores))
+              << "mode=" << static_cast<int>(mode);
+          std::vector<float> dequantized_mode(dim);
+          db.DequantizeToRotatedSpace(0, absl::MakeSpan(dequantized_mode));
+          EXPECT_THAT(dequantized_mode, Pointwise(FloatEq(), dequantized))
+              << "mode=" << static_cast<int>(mode);
+        }
+      }
+    }
+  }
+}
+
+TEST(UniformInnerGridScoringTest, UpdatePointRejectsMismatchedUniformGrid) {
+  const size_t dim = 64;
+  absl::BitGen bitgen;
+  TurboQuantCodec tq(dim, kSeed, TurboQuantDistanceMetric::kDotProductDistance);
+  const auto vecs = RandomVectors(1, dim, bitgen, /*normalize=*/false);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto db_uniform,
+      TurboQuantDatasetSoA::Create(
+          tq, /*num_datapoints=*/2,
+          TurboQuantDatasetOptions{.quantization_bits = 8,
+                                   .uniform_inner_grid = true}));
+  ASSERT_OK_AND_ASSIGN(
+      auto dp_nonuniform,
+      EncodeDatapoint(tq, vecs[0],
+                      EncodeDatapointOptions{.quantization_bits = 8,
+                                             .uniform_inner_grid = false}));
+  ASSERT_OK_AND_ASSIGN(
+      auto dp_uniform,
+      EncodeDatapoint(tq, vecs[0],
+                      EncodeDatapointOptions{.quantization_bits = 8,
+                                             .uniform_inner_grid = true}));
+
+  EXPECT_THAT(db_uniform.UpdatePoint(dp_nonuniform.view(), 0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_OK(db_uniform.UpdatePoint(tq, vecs[0], 0));
+  EXPECT_OK(db_uniform.UpdatePoint(dp_uniform.view(), 1));
+
+  const TurboQuantBasePointView view0 = db_uniform.DataPointView(0);
+  const TurboQuantBasePointView expected_view = dp_uniform.view();
+  EXPECT_EQ(view0.quantized_data, expected_view.quantized_data);
+  EXPECT_EQ(view0.extra_precision_data, expected_view.extra_precision_data);
+  EXPECT_EQ(view0.norm_scaling_factor_4plusk,
+            expected_view.norm_scaling_factor_4plusk);
+  EXPECT_TRUE(view0.uniform_inner_grid);
+  EXPECT_NE(view0.extra_precision_data,
+            dp_nonuniform.view().extra_precision_data);
 }
 
 }  // namespace

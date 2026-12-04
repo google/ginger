@@ -22,6 +22,9 @@
 // bit depths >= 4 bits per dimension (4-bit base code + kBitsPerDim extra
 // bits).
 
+#include <type_traits>
+
+#include "absl/log/absl_log.h"
 #include "ginger/turboquant/codebooks/codebooks.h"
 
 namespace ginger {
@@ -78,6 +81,36 @@ struct PositiveCentroidTable {
   }
   const float* data() const { return table; }
 };
+
+template <int kBitsPerDim>
+inline constexpr PositiveCentroidTable<kBitsPerDim> kPositiveCentroidTable{};
+
+template <int kBitsPerDim>
+inline constexpr SignedCentroidTable<kBitsPerDim> kSignedCentroidTable{};
+
+// Dispatches a runtime `extra_bits_per_dim` in {1, 2, 3, 4, 6, 8} to a
+// compile-time `std::integral_constant<int, k>` argument.
+template <class F>
+decltype(auto) DispatchExtraBits(int extra_bits_per_dim, F&& fn) {
+  switch (extra_bits_per_dim) {
+    case 1:
+      return fn(std::integral_constant<int, 1>{});
+    case 2:
+      return fn(std::integral_constant<int, 2>{});
+    case 3:
+      return fn(std::integral_constant<int, 3>{});
+    case 4:
+      return fn(std::integral_constant<int, 4>{});
+    case 6:
+      return fn(std::integral_constant<int, 6>{});
+    case 8:
+      return fn(std::integral_constant<int, 8>{});
+    default:
+      ABSL_LOG(FATAL) << "Unsupported extra_bits_per_dim: "
+                      << extra_bits_per_dim
+                      << ". Supported values are 1, 2, 3, 4, 6, 8.";
+  }
+}
 
 }  // namespace turboquant_internal
 }  // namespace ginger

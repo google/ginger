@@ -26,6 +26,21 @@
 
 namespace ginger {
 
+struct EncodeDatapointOptions {
+  // Total number of bits per dimension. Valid values are 4, 5, 6, 7, 8, 10,
+  // and 12.
+  int quantization_bits = 4;
+
+  // Set to true when encoding for a dataset that uses
+  // `ScalingStorageMode::kIn3BitPrefix` (i.e., `dataset.has_3bit_prefix()`).
+  bool has_3bit_prefix = false;
+
+  // If true, extra-precision (4+k bit) quantization uses the per-bucket
+  // MSE-optimal uniform-grid inner codebook (`kUniformGrid<k>`) instead
+  // of the non-uniform inner codebook tables.
+  bool uniform_inner_grid = false;
+};
+
 struct EncodeDatapointResult {
   float unquantized_squared_norm;
   float norm_scaling_factor_4bit;
@@ -47,32 +62,17 @@ namespace internal {
 
 // `coordinates` must have exactly `dimensionality` entries.
 // `output_coordinates` must have exactly `num_bytes_per_datapoint` entries.
-// The encoded datapoint is stored in output_coordinates,
-// and the squared norm of the original coordinates, the ratio of the original
-// norm and the 4 bit quantized norm and the ratio of the original norm and
-// the 4+k bit quantized norm is returned in the EncodeDatapointResult struct.
-//
-// quantization_bits parameter below is the total number of bits per dimension
-// used for quantization. The extra bits k are stored in
-// output_extra_precision_data. It defaults to 4 and currently setting it to
-// 4, 5, 6, 7, 8, 10, or 12 is supported.
-//
-// Set `has_3bit_prefix` to true when encoding for a dataset that uses
-// `ScalingStorageMode::kIn3BitPrefix` (i.e., `dataset.has_3bit_prefix()`).
+// The encoded datapoint is stored in `output_coordinates`, any extra precision
+// bits in `output_extra_precision_data`, and the squared norm and scaling
+// factors are returned in `EncodeDatapointResult`.
 absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
     absl::Span<const float> coordinates, absl::Span<uint8_t> output_coordinates,
-    int quantization_bits, absl::Span<uint8_t> output_extra_precision_data,
-    size_t dimensionality, size_t num_bytes_per_datapoint,
-    size_t turboslice_dimensionality, const HadamardAndMatrixRotation& rotation,
-    bool has_3bit_prefix);
+    absl::Span<uint8_t> output_extra_precision_data, size_t dimensionality,
+    size_t num_bytes_per_datapoint, size_t turboslice_dimensionality,
+    const HadamardAndMatrixRotation& rotation,
+    const EncodeDatapointOptions& options);
 
 }  // namespace internal
-
-// Computes the query byte sum for a quantized datapoint directly by decoding
-// codebook centroids without reencoding into a full query vector.
-int32_t ComputeQueryByteSum(size_t dimensionality,
-                            absl::Span<const uint8_t> quantized_data,
-                            bool has_3bit_prefix);
 
 }  // namespace ginger
 

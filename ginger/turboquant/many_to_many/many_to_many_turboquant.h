@@ -134,6 +134,14 @@ void ManyToManyTurboQuant(const TurboQuantDatasetSoA& queries,
                           IndexSubset query_subset, ManyToManyCallback callback,
                           ManyToManyTurboQuantWorkspace& workspace);
 
+// Symmetric all-pairs scoring over `subset` of `points`. Scores each pair
+// `(i, j)` with `i < j` once and emits both `(i, j)` and `(j, i)` through
+// `callback` (no self pairs).
+void ManyToManyTurboQuantSymmetric(const TurboQuantDatasetSoA& points,
+                                   IndexSubset subset,
+                                   ManyToManyCallback callback,
+                                   ManyToManyTurboQuantWorkspace& workspace);
+
 }  // namespace ginger
 
 #endif  // GINGER_TURBOQUANT_MANY_TO_MANY_MANY_TO_MANY_TURBOQUANT_H_

@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <type_traits>
 #include <vector>
 
@@ -37,7 +38,6 @@
 namespace ginger {
 constexpr size_t kBlockSize = 16;
 constexpr size_t kBlockSize8 = 8;
-constexpr size_t kMaxQueries = 16;
 
 namespace {
 absl::Span<const float> DocSpan(const ChamferDataset& dataset,
@@ -82,7 +82,8 @@ using HWY_NAMESPACE::ForIndex;
 
 // Computes query-document dot products for a tile of (NumBlocks x NumQueries)
 // candidate/query pairs and writes the per-query max-over-lanes into
-// out_scores.
+// out_scores (if kQ2D) and merges the per-token max-over-queries into
+// out_d2q_max (if kD2Q).
 //
 // Each "block" is a BlockSize x dim matrix of document token embeddings
 // stored in transposed layout (b_ptrs[b] points to BlockSize floats for
@@ -91,14 +92,19 @@ using HWY_NAMESPACE::ForIndex;
 // out_scores layout: out_scores[b * nq + (q_tile_start + q)] is the max dot
 // product between query q and any token in block b.
 //
+// out_d2q_max layout: out_d2q_max[b * BlockSize + t] is the max dot product
+// between token t of block b and any query scored so far.
+//
 // Instantiated with BlockSize=kBlockSize (16) for full blocks and
 // BlockSize=kBlockSize8 (8) for micro-blocks.
-template <size_t NumBlocks, size_t NumQueries, size_t BlockSize, class D>
+template <size_t NumBlocks, size_t NumQueries, size_t BlockSize, bool kQ2D,
+          bool kD2Q, class D>
 HWY_INLINE void ScoreTransposedTile(D d_tag, absl::Span<const float> query,
                                     size_t dimensions,
                                     const float* const* HWY_RESTRICT block_ptrs,
                                     size_t query_tile_start,
-                                    float* HWY_RESTRICT out_scores) {
+                                    float* HWY_RESTRICT out_scores,
+                                    float* HWY_RESTRICT out_d2q_max) {
   static_assert(NumBlocks <= 4 && NumQueries <= 4,
                 "Tile dimensions must be <= 4");
   const size_t num_queries = query.size() / dimensions;
@@ -150,58 +156,77 @@ HWY_INLINE void ScoreTransposedTile(D d_tag, absl::Span<const float> query,
       });
     }
 
-    ForIndex<NumBlocks * NumQueries>(
-        [&](auto i) HWY_ATTR { MaxDot(i) = hn::Max(MaxDot(i), Dot(i)); });
+    if constexpr (kQ2D) {
+      ForIndex<NumBlocks * NumQueries>(
+          [&](auto i) HWY_ATTR { MaxDot(i) = hn::Max(MaxDot(i), Dot(i)); });
+    }
+    if constexpr (kD2Q) {
+      ForIndex<NumBlocks>([&](auto b) HWY_ATTR {
+        float* d2q_ptr = out_d2q_max + b.value * BlockSize + token_slice_start;
+        auto d2q_max = hn::LoadU(d_tag, d2q_ptr);
+        ForIndex<NumQueries>([&](auto q) HWY_ATTR {
+          constexpr size_t i = b.value * NumQueries + q.value;
+          d2q_max = hn::Max(d2q_max, Dot(std::integral_constant<size_t, i>{}));
+        });
+        hn::StoreU(d2q_max, d_tag, d2q_ptr);
+      });
+    }
   }
 
   // Reduce across SIMD lanes and write results.
-  ForIndex<NumBlocks>([&](auto b) HWY_ATTR {
-    ForIndex<NumQueries>([&](auto q) HWY_ATTR {
-      constexpr size_t i = b.value * NumQueries + q.value;
-      out_scores[b.value * num_queries + (query_tile_start + q.value)] =
-          hn::ReduceMax(d_tag, MaxDot(std::integral_constant<size_t, i>{}));
+  if constexpr (kQ2D) {
+    ForIndex<NumBlocks>([&](auto b) HWY_ATTR {
+      ForIndex<NumQueries>([&](auto q) HWY_ATTR {
+        constexpr size_t i = b.value * NumQueries + q.value;
+        out_scores[b.value * num_queries + (query_tile_start + q.value)] =
+            hn::ReduceMax(d_tag, MaxDot(std::integral_constant<size_t, i>{}));
+      });
     });
-  });
+  }
 }
 
 // Iterates over query tiles of size 4 and 1 to cover all num_queries.
-template <size_t NumBlocks, size_t BlockSize, class D>
+template <size_t NumBlocks, size_t BlockSize, bool kQ2D, bool kD2Q, class D>
 HWY_INLINE void ScoreBlocks(D d_tag, absl::Span<const float> query,
                             size_t dimensions,
                             const float* const* HWY_RESTRICT block_ptrs,
-                            float* HWY_RESTRICT out_scores) {
+                            float* HWY_RESTRICT out_scores,
+                            float* HWY_RESTRICT out_d2q_max) {
   const size_t num_queries = query.size() / dimensions;
   size_t query_idx = 0;
   for (; query_idx + 4 <= num_queries; query_idx += 4) {
-    ScoreTransposedTile<NumBlocks, 4, BlockSize>(
-        d_tag, query, dimensions, block_ptrs, query_idx, out_scores);
+    ScoreTransposedTile<NumBlocks, 4, BlockSize, kQ2D, kD2Q>(
+        d_tag, query, dimensions, block_ptrs, query_idx, out_scores,
+        out_d2q_max);
   }
   for (; query_idx < num_queries; ++query_idx) {
-    ScoreTransposedTile<NumBlocks, 1, BlockSize>(
-        d_tag, query, dimensions, block_ptrs, query_idx, out_scores);
+    ScoreTransposedTile<NumBlocks, 1, BlockSize, kQ2D, kD2Q>(
+        d_tag, query, dimensions, block_ptrs, query_idx, out_scores,
+        out_d2q_max);
   }
 }
 
 // Resolves the NumBlocks template from the runtime num_blocks value (1..4).
-template <size_t BlockSize, class D>
+template <size_t BlockSize, bool kQ2D, bool kD2Q, class D>
 HWY_INLINE void ScoreBlocksDispatch(size_t num_blocks, D d_tag,
                                     absl::Span<const float> query,
                                     size_t dimensions,
                                     const float* const* HWY_RESTRICT block_ptrs,
-                                    float* HWY_RESTRICT out_scores) {
+                                    float* HWY_RESTRICT out_scores,
+                                    float* HWY_RESTRICT out_d2q_max) {
   switch (num_blocks) {
     case 4:
-      return ScoreBlocks<4, BlockSize>(d_tag, query, dimensions, block_ptrs,
-                                       out_scores);
+      return ScoreBlocks<4, BlockSize, kQ2D, kD2Q>(
+          d_tag, query, dimensions, block_ptrs, out_scores, out_d2q_max);
     case 3:
-      return ScoreBlocks<3, BlockSize>(d_tag, query, dimensions, block_ptrs,
-                                       out_scores);
+      return ScoreBlocks<3, BlockSize, kQ2D, kD2Q>(
+          d_tag, query, dimensions, block_ptrs, out_scores, out_d2q_max);
     case 2:
-      return ScoreBlocks<2, BlockSize>(d_tag, query, dimensions, block_ptrs,
-                                       out_scores);
+      return ScoreBlocks<2, BlockSize, kQ2D, kD2Q>(
+          d_tag, query, dimensions, block_ptrs, out_scores, out_d2q_max);
     default:
-      return ScoreBlocks<1, BlockSize>(d_tag, query, dimensions, block_ptrs,
-                                       out_scores);
+      return ScoreBlocks<1, BlockSize, kQ2D, kD2Q>(
+          d_tag, query, dimensions, block_ptrs, out_scores, out_d2q_max);
   }
 }
 
@@ -244,16 +269,18 @@ HWY_INLINE hn::Vec<DQ> Reduce4Vectors(D d_tag, DH dh, DQ dq, hn::Vec<D> sum0,
 }
 
 // Scores all doc tokens against a single query using SIMD dot products.
-// Maintains a running max over all token dot products.
-template <class D>
+// Maintains a running max over all token dot products in out_max[0] (if kQ2D)
+// and a running max over queries per doc token in out_d2q_max (if kD2Q).
+template <bool kQ2D, bool kD2Q, class D>
 HWY_INLINE void ScoreTileRowMajor1(D d_tag, const float* HWY_RESTRICT query_ptr,
                                    size_t dimensions,
                                    absl::Span<const float> doc,
-                                   float* HWY_RESTRICT out_max) {
+                                   float* HWY_RESTRICT out_max,
+                                   float* HWY_RESTRICT out_d2q_max) {
   const size_t num_doc_tokens = doc.size() / dimensions;
   const float* HWY_RESTRICT doc_ptr = doc.data();
   const size_t lanes = hn::Lanes(d_tag);
-  float max_score = out_max[0];
+  float max_score = kQ2D ? out_max[0] : 0.0f;
 
   for (size_t doc_token_idx = 0; doc_token_idx < num_doc_tokens;
        ++doc_token_idx) {
@@ -269,25 +296,30 @@ HWY_INLINE void ScoreTileRowMajor1(D d_tag, const float* HWY_RESTRICT query_ptr,
       dot0 += query_ptr[dim_idx] * doc_tok[dim_idx];
     }
     max_score = std::max(max_score, dot0);
+    if constexpr (kD2Q) {
+      out_d2q_max[doc_token_idx] = std::max(out_d2q_max[doc_token_idx], dot0);
+    }
   }
-  out_max[0] = max_score;
+  if constexpr (kQ2D) out_max[0] = max_score;
 }
 
 // Scores doc tokens against 4 queries simultaneously. Updates
-// out_max[0..3] with the maximum dot product per query. Uses a 4-query x
-// 4-doc GEMM tile for the inner loop to maximize FMA throughput, then falls
-// back to 1-doc-at-a-time for the 0..3 remainder.
+// out_max[0..3] with the maximum dot product per query (if kQ2D) and
+// out_d2q_max with the maximum dot product per doc token (if kD2Q). Uses a
+// 4-query x 4-doc GEMM tile for the inner loop to maximize FMA throughput, then
+// falls back to 1-doc-at-a-time for the 0..3 remainder.
 //
 // When SIMD width >= 16 lanes (AVX-512), uses Reduce4Vectors for batched
 // horizontal reduction (4 reductions in ~12 instructions instead of 16
 // individual ReduceSum calls). Falls through to ScoreTileRowMajor1 on
 // narrower targets (NEON, SSE, AVX2).
-template <class D>
+template <bool kQ2D, bool kD2Q, class D>
 HWY_INLINE void ScoreTileRowMajor4(D d_tag,
                                    const float* HWY_RESTRICT queries_ptr,
                                    size_t dimensions,
                                    absl::Span<const float> doc,
-                                   float* HWY_RESTRICT out_max) {
+                                   float* HWY_RESTRICT out_max,
+                                   float* HWY_RESTRICT out_d2q_max) {
   const size_t num_doc_tokens = doc.size() / dimensions;
   const float* HWY_RESTRICT doc_ptr = doc.data();
   const size_t lanes = hn::Lanes(d_tag);
@@ -347,6 +379,10 @@ HWY_INLINE void ScoreTileRowMajor4(D d_tag,
             Acc(std::integral_constant<size_t, base + 2>{}),
             Acc(std::integral_constant<size_t, base + 3>{}));
         max_perm = hn::Max(max_perm, dots);
+        if constexpr (kD2Q) {
+          float& d2q_max = out_d2q_max[doc_token_idx + d.value];
+          d2q_max = std::max(d2q_max, hn::ReduceMax(dq, dots));
+        }
       });
     }
 
@@ -371,41 +407,64 @@ HWY_INLINE void ScoreTileRowMajor4(D d_tag,
                                  Sum(std::integral_constant<size_t, 2>{}),
                                  Sum(std::integral_constant<size_t, 3>{}));
       max_perm = hn::Max(max_perm, dots);
+      if constexpr (kD2Q) {
+        out_d2q_max[doc_token_idx] =
+            std::max(out_d2q_max[doc_token_idx], hn::ReduceMax(dq, dots));
+      }
     }
 
-    alignas(16) float max_buf[4];
-    hn::StoreU(max_perm, dq, max_buf);
-    // Reduce4Vectors yields horizontal sums in permuted channel order [0, 2, 1,
-    // 3].
-    out_max[0] = std::max(out_max[0], max_buf[0]);  // Query 0
-    out_max[1] = std::max(out_max[1], max_buf[2]);  // Query 1
-    out_max[2] = std::max(out_max[2], max_buf[1]);  // Query 2
-    out_max[3] = std::max(out_max[3], max_buf[3]);  // Query 3
+    if constexpr (kQ2D) {
+      alignas(16) float max_buf[4];
+      hn::StoreU(max_perm, dq, max_buf);
+      // Reduce4Vectors yields horizontal sums in permuted channel order [0, 2,
+      // 1, 3].
+      out_max[0] = std::max(out_max[0], max_buf[0]);  // Query 0
+      out_max[1] = std::max(out_max[1], max_buf[2]);  // Query 1
+      out_max[2] = std::max(out_max[2], max_buf[1]);  // Query 2
+      out_max[3] = std::max(out_max[3], max_buf[3]);  // Query 3
+    }
     return;
   }
 
   // Fallback for smaller vector widths or non-multiple dimensions.
   for (size_t q = 0; q < 4; ++q) {
-    ScoreTileRowMajor1(d_tag, query_ptrs[q], dimensions, doc, out_max + q);
+    ScoreTileRowMajor1<kQ2D, kD2Q>(d_tag, query_ptrs[q], dimensions, doc,
+                                   kQ2D ? out_max + q : nullptr, out_d2q_max);
   }
 }
 
-template <class D>
-HWY_INLINE void ScoreRowMajorBlocks(D d_tag, absl::Span<const float> query,
-                                    size_t dimensions,
-                                    absl::Span<const float> doc,
-                                    float* HWY_RESTRICT out_max) {
+// Scores fewer than kBlockSize8 row-major doc tokens against all queries and
+// returns the sum over doc tokens of the max dot product with any query (if
+// kD2Q).
+template <bool kQ2D, bool kD2Q, class D>
+HWY_INLINE float ScoreRowMajorBlocks(D d_tag, absl::Span<const float> query,
+                                     size_t dimensions,
+                                     absl::Span<const float> doc,
+                                     float* HWY_RESTRICT out_max) {
   const size_t num_queries = query.size() / dimensions;
   const float* HWY_RESTRICT queries_ptr = query.data();
+  const size_t num_doc_tokens = doc.size() / dimensions;
+  ABSL_DCHECK_LT(num_doc_tokens, kBlockSize8);
+  float d2q_max[kBlockSize8];
+  if constexpr (kD2Q) {
+    std::fill_n(d2q_max, num_doc_tokens,
+                -std::numeric_limits<float>::infinity());
+  }
   size_t query_idx = 0;
   for (; query_idx + 4 <= num_queries; query_idx += 4) {
-    ScoreTileRowMajor4(d_tag, queries_ptr + query_idx * dimensions, dimensions,
-                       doc, out_max + query_idx);
+    ScoreTileRowMajor4<kQ2D, kD2Q>(
+        d_tag, queries_ptr + query_idx * dimensions, dimensions, doc,
+        kQ2D ? out_max + query_idx : nullptr, d2q_max);
   }
   for (; query_idx < num_queries; ++query_idx) {
-    ScoreTileRowMajor1(d_tag, queries_ptr + query_idx * dimensions, dimensions,
-                       doc, out_max + query_idx);
+    ScoreTileRowMajor1<kQ2D, kD2Q>(
+        d_tag, queries_ptr + query_idx * dimensions, dimensions, doc,
+        kQ2D ? out_max + query_idx : nullptr, d2q_max);
   }
+  if constexpr (kD2Q) {
+    return std::accumulate(d2q_max, d2q_max + num_doc_tokens, 0.0f);
+  }
+  return 0.0f;
 }
 
 HWY_INLINE float AverageSimilarity(const float* HWY_RESTRICT scores,
@@ -424,21 +483,6 @@ HWY_INLINE void MergeScores(float* HWY_RESTRICT accumulated_max_scores,
     accumulated_max_scores[query_idx] =
         std::max(accumulated_max_scores[query_idx], new_scores[query_idx]);
   }
-}
-
-// Maximum number of query tokens supported by DocTracker stack buffers.
-
-template <class D>
-HWY_INLINE float ScoreCandidateRowMajor(D d_tag, absl::Span<const float> query,
-                                        size_t dimensions,
-                                        absl::Span<const float> doc,
-                                        float inv_num_queries) {
-  const size_t num_queries = query.size() / dimensions;
-  float max_score_per_query[kMaxQueries];
-  std::fill_n(max_score_per_query, num_queries,
-              -std::numeric_limits<float>::infinity());
-  ScoreRowMajorBlocks(d_tag, query, dimensions, doc, max_score_per_query);
-  return AverageSimilarity(max_score_per_query, num_queries, inv_num_queries);
 }
 
 // Issues cache prefetches across a document's token storage.
@@ -472,14 +516,17 @@ struct PendingBuffer {
 };
 
 // Manages in-flight document state for cross-doc block batching.
-// Owns all scratch buffers (stack-allocated, bounded by kMaxQueries and
+// Uses caller-provided scratch buffers (sized by the number of queries and
 // kMaxInFlight) and provides methods to allocate/free slots, push blocks,
 // and flush pending batches.
+template <bool kQ2D, bool kD2Q>
 struct DocTracker {
   // Per-slot state.
   struct Slot {
     GingerNodeId neighbor_idx;
     uint16_t pending_count;
+    size_t num_tokens;
+    float d2q_sum;
   };
 
   // Context (constant for the entire scoring pass).
@@ -487,14 +534,14 @@ struct DocTracker {
   size_t dimensions;
   size_t num_queries;
   absl::Span<DistanceAndId> neighbors;
+  absl::Span<float> d2q_out;
   float inv_num_queries;
-  bool accumulate;
   hn::CappedTag<float, 16> d_tag;
   hn::CappedTag<float, 8> d8_tag;
 
-  // Scratch buffers.
-  HWY_ALIGN float scores[4 * kMaxQueries];
-  HWY_ALIGN float doc_max[kMaxInFlight * kMaxQueries];
+  // Scratch buffers, null unless kQ2D.
+  float* scores;   // [4 * num_queries]
+  float* doc_max;  // [kMaxInFlight * num_queries]
 
   // Slot management.
   Slot slots[kMaxInFlight];
@@ -506,40 +553,66 @@ struct DocTracker {
   PendingBuffer pending_8;
 
   void Init(absl::Span<const float> q, size_t dims,
-            absl::Span<DistanceAndId> nbrs, float inv_total_queries,
-            bool accum = false) {
+            absl::Span<DistanceAndId> nbrs, absl::Span<float> d2q,
+            float inv_total_queries, std::vector<float>& scratch) {
     query = q;
     dimensions = dims;
     num_queries = q.size() / dims;
     neighbors = nbrs;
+    d2q_out = d2q;
     inv_num_queries = inv_total_queries;
-    accumulate = accum;
+    if constexpr (kQ2D) {
+      if (scratch.size() < (4 + kMaxInFlight) * num_queries) {
+        scratch.resize((4 + kMaxInFlight) * num_queries);
+      }
+      scores = scratch.data();
+      doc_max = scores + 4 * num_queries;
+    } else {
+      scores = nullptr;
+      doc_max = nullptr;
+    }
     free_top = kMaxInFlight;
     for (size_t i = 0; i < kMaxInFlight; ++i) {
       free_stack[i] = kMaxInFlight - 1 - i;
     }
   }
 
-  uint8_t AllocSlot(GingerNodeId neighbor_idx, uint16_t expected_blocks) {
+  uint8_t AllocSlot(GingerNodeId neighbor_idx, uint16_t expected_blocks,
+                    size_t num_tokens) {
     ABSL_DCHECK_GT(free_top, 0);
     const uint8_t slot = free_stack[--free_top];
-    slots[slot] = {neighbor_idx, expected_blocks};
-    std::fill_n(doc_max + slot * num_queries, num_queries,
-                -std::numeric_limits<float>::infinity());
+    slots[slot] = {neighbor_idx, expected_blocks, num_tokens, 0.0f};
+    if constexpr (kQ2D) {
+      std::fill_n(doc_max + slot * num_queries, num_queries,
+                  -std::numeric_limits<float>::infinity());
+    }
     return slot;
   }
 
   float* SlotScores(uint8_t slot) { return doc_max + slot * num_queries; }
 
   // Scores a small doc (< 8 tokens) entirely in row-major layout.
-  float ScoreSmallDoc(absl::Span<const float> doc) {
-    return ScoreCandidateRowMajor(d_tag, query, dimensions, doc,
-                                  inv_num_queries);
+  void ScoreSmallDoc(absl::Span<const float> doc, size_t neighbor_idx,
+                     size_t num_tokens) {
+    if constexpr (kQ2D) {
+      std::fill_n(scores, num_queries, -std::numeric_limits<float>::infinity());
+    }
+    const float d2q_sum =
+        ScoreRowMajorBlocks<kQ2D, kD2Q>(d_tag, query, dimensions, doc, scores);
+    if constexpr (kQ2D) {
+      neighbors[neighbor_idx].distance =
+          AverageSimilarity(scores, num_queries, inv_num_queries);
+    }
+    if constexpr (kD2Q) {
+      d2q_out[neighbor_idx] = -d2q_sum / static_cast<float>(num_tokens);
+    }
   }
 
   // Scores remainder tokens (< 8) and merges into the slot's max scores.
   void ScoreRemainder(absl::Span<const float> doc, uint8_t slot) {
-    ScoreRowMajorBlocks(d_tag, query, dimensions, doc, SlotScores(slot));
+    const float d2q_sum = ScoreRowMajorBlocks<kQ2D, kD2Q>(
+        d_tag, query, dimensions, doc, kQ2D ? SlotScores(slot) : nullptr);
+    if constexpr (kD2Q) slots[slot].d2q_sum += d2q_sum;
   }
 
   void PushFullBlock(const float* ptr, uint8_t slot) {
@@ -563,12 +636,14 @@ struct DocTracker {
 
  private:
   void FinalizeSlot(uint8_t slot) {
-    const float sim =
-        AverageSimilarity(SlotScores(slot), num_queries, inv_num_queries);
-    if (accumulate) {
-      neighbors[slots[slot].neighbor_idx].distance += sim;
-    } else {
-      neighbors[slots[slot].neighbor_idx].distance = sim;
+    const GingerNodeId neighbor_idx = slots[slot].neighbor_idx;
+    if constexpr (kQ2D) {
+      neighbors[neighbor_idx].distance =
+          AverageSimilarity(SlotScores(slot), num_queries, inv_num_queries);
+    }
+    if constexpr (kD2Q) {
+      d2q_out[neighbor_idx] =
+          -slots[slot].d2q_sum / static_cast<float>(slots[slot].num_tokens);
     }
     free_stack[free_top++] = slot;
   }
@@ -576,11 +651,25 @@ struct DocTracker {
   template <size_t BlockSize, class D>
   void Flush(D d, PendingBuffer& pending) {
     if (pending.count == 0) return;
-    ScoreBlocksDispatch<BlockSize>(pending.count, d, query, dimensions,
-                                   pending.ptrs, scores);
+    HWY_ALIGN float d2q_max[4 * kBlockSize];
+    if constexpr (kD2Q) {
+      std::fill_n(d2q_max, pending.count * BlockSize,
+                  -std::numeric_limits<float>::infinity());
+    }
+    ScoreBlocksDispatch<BlockSize, kQ2D, kD2Q>(
+        pending.count, d, query, dimensions, pending.ptrs, scores, d2q_max);
     for (size_t i = 0; i < pending.count; ++i) {
       const uint8_t slot = pending.slots[i];
-      MergeScores(SlotScores(slot), scores + i * num_queries, num_queries);
+      if constexpr (kQ2D) {
+        MergeScores(SlotScores(slot), scores + i * num_queries, num_queries);
+      }
+      if constexpr (kD2Q) {
+        auto d2q_sum = hn::Zero(d);
+        for (size_t t = 0; t < BlockSize; t += hn::Lanes(d)) {
+          d2q_sum = hn::Add(d2q_sum, hn::LoadU(d, d2q_max + i * BlockSize + t));
+        }
+        slots[slot].d2q_sum += hn::ReduceSum(d, d2q_sum);
+      }
       if (--slots[slot].pending_count == 0) {
         FinalizeSlot(slot);
       }
@@ -591,15 +680,16 @@ struct DocTracker {
 
 }  // namespace
 
-void ChamferDistanceSimd(absl::Span<const float> query,
-                         absl::Span<DistanceAndId> neighbors,
-                         const ChamferDataset& dataset, float inv_total_queries,
-                         bool accumulate = false) {
+template <bool kQ2D, bool kD2Q>
+void ScoreNeighbors(absl::Span<const float> query,
+                    absl::Span<DistanceAndId> neighbors,
+                    const ChamferDataset& dataset, float inv_total_queries,
+                    absl::Span<float> d2q_out, std::vector<float>& scratch) {
   const size_t dimensions = dataset.dimensionality();
-  ABSL_QCHECK_LE(query.size() / dimensions, kMaxQueries);
 
-  DocTracker tracker;
-  tracker.Init(query, dimensions, neighbors, inv_total_queries, accumulate);
+  DocTracker<kQ2D, kD2Q> tracker;
+  tracker.Init(query, dimensions, neighbors, d2q_out, inv_total_queries,
+               scratch);
 
   const size_t block_stride = kBlockSize * dimensions;
 
@@ -616,21 +706,15 @@ void ChamferDistanceSimd(absl::Span<const float> query,
     const GingerNodeId id = neighbors[ni].id;
     const size_t num_tokens = dataset.num_tokens(id);
     if (num_tokens == 0) {
-      if (!accumulate) {
-        neighbors[ni].distance = 0.0f;
-      }
+      if constexpr (kQ2D) neighbors[ni].distance = 0.0f;
+      if constexpr (kD2Q) d2q_out[ni] = 0.0f;
       continue;
     }
 
     absl::Span<const float> doc = DocSpan(dataset, id);
 
     if (num_tokens < kBlockSize8) {
-      const float sim = tracker.ScoreSmallDoc(doc);
-      if (accumulate) {
-        neighbors[ni].distance += sim;
-      } else {
-        neighbors[ni].distance = sim;
-      }
+      tracker.ScoreSmallDoc(doc, ni, num_tokens);
       continue;
     }
 
@@ -639,8 +723,8 @@ void ChamferDistanceSimd(absl::Span<const float> query,
     const uint16_t expected_blocks =
         static_cast<uint16_t>(num_full_blocks + (has_tail ? 1 : 0));
 
-    const uint8_t slot =
-        tracker.AllocSlot(static_cast<GingerNodeId>(ni), expected_blocks);
+    const uint8_t slot = tracker.AllocSlot(static_cast<GingerNodeId>(ni),
+                                           expected_blocks, num_tokens);
 
     // Score remainder, before pushing transposed blocks to pending.
     const size_t num_remainder = num_tokens % kBlockSize8;
@@ -665,6 +749,25 @@ void ChamferDistanceSimd(absl::Span<const float> query,
   tracker.FlushAll();
 }
 
+// Writes query-to-document distances to neighbors[i].distance if `want_q2d`
+// and document-to-query distances to `d2q_out` unless it is empty.
+void ChamferDistanceSimd(absl::Span<const float> query,
+                         absl::Span<DistanceAndId> neighbors,
+                         const ChamferDataset& dataset, float inv_total_queries,
+                         bool want_q2d, absl::Span<float> d2q_out,
+                         std::vector<float>& scratch) {
+  if (want_q2d && !d2q_out.empty()) {
+    ScoreNeighbors<true, true>(query, neighbors, dataset, inv_total_queries,
+                               d2q_out, scratch);
+  } else if (want_q2d) {
+    ScoreNeighbors<true, false>(query, neighbors, dataset, inv_total_queries,
+                                d2q_out, scratch);
+  } else {
+    ScoreNeighbors<false, true>(query, neighbors, dataset, inv_total_queries,
+                                d2q_out, scratch);
+  }
+}
+
 #undef VEC_GROUP_DEFINE_16
 #undef VEC_GROUP_ACCESSOR_16
 
@@ -687,6 +790,12 @@ void TransposeBlock(const float* HWY_RESTRICT src, float* HWY_RESTRICT dst,
           src[token_idx * dimensions + dim_idx];
     }
   }
+}
+
+// Per-thread scratch for the per-query maxima of the scoring kernel.
+std::vector<float>& ThreadLocalScratch() {
+  thread_local std::vector<float> scratch;
+  return scratch;
 }
 
 }  // namespace
@@ -773,24 +882,47 @@ void ChamferDataset::ChamferDistance(
     return;
   }
   const float inv_total_queries = -1.0f / static_cast<float>(num_queries);
-  if (num_queries <= kMaxQueries) {
-    HWY_DYNAMIC_DISPATCH(ChamferDistanceSimd)(query, neighbors, *this,
-                                              inv_total_queries,
-                                              /*accumulate=*/false);
+  HWY_DYNAMIC_DISPATCH(ChamferDistanceSimd)(
+      query, neighbors, *this, inv_total_queries,
+      /*want_q2d=*/true, /*d2q_out=*/{}, ThreadLocalScratch());
+}
+
+void ChamferDataset::ChamferDistance(absl::Span<const float> query,
+                                     absl::Span<const GingerNodeId> doc_ids,
+                                     absl::Span<float> q2d_out,
+                                     absl::Span<float> d2q_out) const {
+  ABSL_CHECK(q2d_out.empty() || q2d_out.size() == doc_ids.size());
+  ABSL_CHECK(d2q_out.empty() || d2q_out.size() == doc_ids.size());
+  if (q2d_out.empty() && d2q_out.empty()) return;
+  const size_t dimensions = dimensionality();
+  const size_t num_queries =
+      (dimensions == 0) ? 0 : (query.size() / dimensions);
+  if (num_queries == 0) {
+    std::fill(q2d_out.begin(), q2d_out.end(), 0.0f);
+    std::fill(d2q_out.begin(), d2q_out.end(), 0.0f);
     return;
   }
-
-  // When num_queries > kMaxQueries, zero neighbors' distances first and then
-  // accumulate each chunk's contribution directly in-place without allocation.
-  for (DistanceAndId& neighbor : neighbors) {
-    neighbor.distance = 0.0f;
-  }
-  for (size_t q_start = 0; q_start < num_queries; q_start += kMaxQueries) {
-    const size_t chunk_queries = std::min(kMaxQueries, num_queries - q_start);
-    absl::Span<const float> sub_query =
-        query.subspan(q_start * dimensions, chunk_queries * dimensions);
-    HWY_DYNAMIC_DISPATCH(ChamferDistanceSimd)(sub_query, neighbors, *this,
-                                              inv_total_queries, true);
+  const float inv_total_queries = -1.0f / static_cast<float>(num_queries);
+  // The kernel reads ids from and writes query-to-document distances to
+  // DistanceAndId entries, so score through a small on-stack batch.
+  constexpr size_t kBatchSize = 256;
+  DistanceAndId neighbors[kBatchSize];
+  std::vector<float>& scratch = ThreadLocalScratch();
+  for (size_t offset = 0; offset < doc_ids.size(); offset += kBatchSize) {
+    const size_t batch_size = std::min(kBatchSize, doc_ids.size() - offset);
+    for (size_t i = 0; i < batch_size; ++i) {
+      neighbors[i].id = doc_ids[offset + i];
+    }
+    HWY_DYNAMIC_DISPATCH(ChamferDistanceSimd)(
+        query, absl::MakeSpan(neighbors, batch_size), *this, inv_total_queries,
+        !q2d_out.empty(),
+        d2q_out.empty() ? d2q_out : d2q_out.subspan(offset, batch_size),
+        scratch);
+    if (!q2d_out.empty()) {
+      for (size_t i = 0; i < batch_size; ++i) {
+        q2d_out[offset + i] = neighbors[i].distance;
+      }
+    }
   }
 }
 

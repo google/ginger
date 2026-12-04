@@ -15,14 +15,15 @@
 #ifndef GINGER_TURBOQUANT_SCORING_SCORING_SCALAR_REFERENCE_H_
 #define GINGER_TURBOQUANT_SCORING_SCORING_SCALAR_REFERENCE_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
-#include "absl/log/absl_log.h"
 #include "absl/types/span.h"
 #include "ginger/turboquant/codebooks/centroid_tables.h"
 #include "ginger/turboquant/codebooks/codebooks.h"
+#include "ginger/turboquant/codebooks/uniform_grid.h"
 #include "ginger/turboquant/codec/codec.h"
 #include "ginger/turboquant/layout/dataset_soa.h"
 #include "ginger/turboquant/layout/norm_storage.h"
@@ -89,6 +90,29 @@ inline void TurboQuantScoringInt8ScalarReference(
   }
 }
 
+namespace turboquant_internal {
+
+template <int kBitsPerDim>
+constexpr std::array<float, 16 * (1 << kBitsPerDim)>
+MakeSignedUniformGridTable() {
+  constexpr int kNumSubCentroids = 1 << kBitsPerDim;
+  std::array<float, 16 * kNumSubCentroids> table = {};
+  for (int base_code = 0; base_code < 16; ++base_code) {
+    for (int sub = 0; sub < kNumSubCentroids; ++sub) {
+      table[base_code * kNumSubCentroids + sub] =
+          turboquant_codebooks::kUniformGrid<kBitsPerDim>.Centroid(base_code,
+                                                                   sub);
+    }
+  }
+  return table;
+}
+
+template <int kBitsPerDim>
+inline constexpr std::array<float, 16 * (1 << kBitsPerDim)>
+    kSignedUniformGridTable = MakeSignedUniformGridTable<kBitsPerDim>();
+
+}  // namespace turboquant_internal
+
 // Scalar reference implementation for extra precision scoring (4+k bit).
 // This uses float centroid lookups and float query data instead of int8.
 // Used for testing the SIMD implementation.
@@ -109,43 +133,13 @@ inline void TurboQuantScoringExtraPrecisionScalarReference(
   // Select the signed centroid table for the given bit width.
   const int num_sub_centroids = 1 << extra_bits_per_dim;
   const uint16_t extra_mask = num_sub_centroids - 1;
-  const float* centroid_table = nullptr;
-  switch (extra_bits_per_dim) {
-    case 1: {
-      static constexpr turboquant_internal::SignedCentroidTable<1> table{};
-      centroid_table = table.data();
-      break;
-    }
-    case 2: {
-      static constexpr turboquant_internal::SignedCentroidTable<2> table{};
-      centroid_table = table.data();
-      break;
-    }
-    case 3: {
-      static constexpr turboquant_internal::SignedCentroidTable<3> table{};
-      centroid_table = table.data();
-      break;
-    }
-    case 4: {
-      static constexpr turboquant_internal::SignedCentroidTable<4> table{};
-      centroid_table = table.data();
-      break;
-    }
-    case 6: {
-      static constexpr turboquant_internal::SignedCentroidTable<6> table{};
-      centroid_table = table.data();
-      break;
-    }
-    case 8: {
-      static constexpr turboquant_internal::SignedCentroidTable<8> table{};
-      centroid_table = table.data();
-      break;
-    }
-    default:
-      ABSL_LOG(FATAL) << "Unsupported extra_bits_per_dim: "
-                      << extra_bits_per_dim
-                      << ". Supported values are 1, 2, 3, 4, 6, 8.";
-  }
+  const float* centroid_table = turboquant_internal::DispatchExtraBits(
+      extra_bits_per_dim, [&](auto k) {
+        return base_points.uniform_inner_grid()
+                   ? turboquant_internal::kSignedUniformGridTable<k.value>
+                         .data()
+                   : turboquant_internal::kSignedCentroidTable<k.value>.data();
+      });
 
   for (size_t i = 0; i < scores.size(); ++i) {
     const int32_t dp_idx = indices[i];

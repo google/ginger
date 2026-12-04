@@ -154,5 +154,39 @@ TEST(FlatGraphTest, MoveConstructorAndAssignment) {
   EXPECT_THAT(moved_assign.Neighbors(0), ElementsAre(1));
 }
 
+TEST(FlatGraphTest, MovedFromGraphIsValidAndEmpty) {
+  FlatGraph original(2, 3);
+  original.SetNeighbors(0, {1});
+  FlatGraph moved(std::move(original));
+  // NOLINTBEGIN(bugprone-use-after-move)
+  EXPECT_EQ(original.NumNodes(), 0);
+  EXPECT_EQ(original.MaxDegree(), 0);
+  EXPECT_THAT(original.GetData(), IsEmpty());
+  EXPECT_EQ(original.NumBytes(), 0);
+  EXPECT_EQ(original, FlatGraph(0, 0));
+
+  // Copying a moved-from graph yields another empty graph.
+  FlatGraph copy(original);
+  EXPECT_EQ(copy.NumNodes(), 0);
+  EXPECT_THAT(copy.GetData(), IsEmpty());
+  FlatGraph copy_assigned(1, 1);
+  copy_assigned = original;
+  EXPECT_EQ(copy_assigned.NumNodes(), 0);
+  EXPECT_EQ(copy_assigned.MaxDegree(), 0);
+
+  FlatGraph move_assigned(1, 1);
+  move_assigned = std::move(moved);
+  EXPECT_EQ(moved.NumNodes(), 0);
+  EXPECT_EQ(moved.MaxDegree(), 0);
+  EXPECT_THAT(moved.GetData(), IsEmpty());
+  // NOLINTEND(bugprone-use-after-move)
+  EXPECT_THAT(move_assigned.Neighbors(0), ElementsAre(1));
+
+  // A moved-from graph can be reassigned and used again.
+  original = FlatGraph(1, 2);
+  original.SetNeighbors(0, {0});
+  EXPECT_THAT(original.Neighbors(0), ElementsAre(0));
+}
+
 }  // namespace
 }  // namespace ginger

@@ -51,11 +51,6 @@ struct TurboQuantDatasetOptions {
   // 6, 7, 8, 10, and 12.
   int quantization_bits = 4;
 
-  // If true, the sum of the quantized byte values is precalculated and stored
-  // for each datapoint. This speeds up constructing queries from datapoints in
-  // this dataset.
-  bool store_query_byte_sums = false;
-
   // Whether the datapoints are unit-normalized, which lets SQUARED_L2 scoring
   // skip storing squared norms.
   bool normalized_datapoints = false;
@@ -63,6 +58,11 @@ struct TurboQuantDatasetOptions {
   // Where the 4-bit norm scaling factor (and the squared norm, if stored) is
   // kept; see `ScalingStorageMode`.
   ScalingStorageMode scaling_storage_mode = ScalingStorageMode::kSeparateArray;
+
+  // If true, extra-precision (4+k bit) quantization uses the per-bucket
+  // MSE-optimal uniform-grid inner codebook (`kUniformGrid<k>`) instead
+  // of the non-uniform inner codebook tables.
+  bool uniform_inner_grid = false;
 };
 
 // The user is responsible for ensuring that requested datapoints are encoded by
@@ -119,7 +119,6 @@ class TurboQuantDatasetSoA final : public TurboQuantDataset {
   ScalingStorageMode scaling_storage_mode() const {
     return scaling_storage_mode_;
   }
-  bool store_query_byte_sums() const { return store_query_byte_sums_; }
   const uint8_t* quantized_data() const { return quantized_data_.data(); }
   const uint8_t* extra_precision_data() const {
     return extra_precision_data_.data();
@@ -146,13 +145,6 @@ class TurboQuantDatasetSoA final : public TurboQuantDataset {
                ? ScalingStorageMode::kIn3BitPrefix
                : ScalingStorageMode::kSeparateArray;
   }
-
-  // Enables precalculating query byte sums on an already built dataset.
-  void EnableQueryByteSums();
-
-  // Releases memory used by precalculated query byte sums and disables storing
-  // them for future points.
-  void DropQueryByteSums();
 
   NormStorageReader NormReader() const {
     const ScalingStorageMode mode = scaling_storage_mode_4bit();
@@ -236,12 +228,16 @@ class TurboQuantDatasetSoA final : public TurboQuantDataset {
                                         ScoringAccessor accessor) const final;
 
  private:
+  friend class TurboQuantChamferDataset;
+
+  uint8_t* mutable_quantized_data() { return quantized_data_.data(); }
+  size_t quantized_data_size() const { return quantized_data_.size(); }
+
   size_t stride_ = 0;
   // How the norm data is stored, both in norm_data_ and in the tail of each
   // row.
   NormLayout norm_layout_ = NormLayout::kScalingOnly;
   ScalingStorageMode scaling_storage_mode_ = ScalingStorageMode::kSeparateArray;
-  bool store_query_byte_sums_ = false;
   size_t num_datapoints_ = 0;
   std::vector<uint8_t, NoInitAlignedAllocator<uint8_t>> quantized_data_;
   std::vector<uint8_t, NoInitAlignedAllocator<uint8_t>> extra_precision_data_;
@@ -250,12 +246,10 @@ class TurboQuantDatasetSoA final : public TurboQuantDataset {
   // embedded alongside the codes.
   std::unique_ptr<NormStorage> norm_data_;
   std::unique_ptr<NormStorage> turboslice_norm_data_;
-  std::vector<int32_t> query_byte_sums_;
 
   TurboQuantDatasetSoA(const TurboQuantDatasetParams& params,
                        size_t num_datapoints, size_t stride,
-                       ScalingStorageMode scaling_storage_mode,
-                       bool store_query_byte_sums);
+                       ScalingStorageMode scaling_storage_mode);
 
   void WritePointNorms(size_t index, float norm_scaling_factor_4bit,
                        float norm_scaling_factor_turboslice,

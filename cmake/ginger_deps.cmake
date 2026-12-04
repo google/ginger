@@ -216,6 +216,9 @@ if(NOT TARGET KaMinPar::KaMinPar)
   set(KAMINPAR_64BIT_WEIGHTS ON CACHE BOOL "" FORCE)
   set(KAMINPAR_ENABLE_TIMERS OFF CACHE BOOL "" FORCE)
   set(KAMINPAR_DOWNLOAD_TBB OFF CACHE BOOL "" FORCE)
+  # Keep KaMinPar from adding -march=native on its own. It still gets
+  # -march=native from CMakeLists.txt when GINGER_ENABLE_MARCH_NATIVE is on.
+  set(KAMINPAR_BUILD_WITH_MTUNE_NATIVE OFF CACHE BOOL "" FORCE)
   FetchContent_Declare(
     kaminpar
     GIT_REPOSITORY https://github.com/KaHIP/KaMinPar.git

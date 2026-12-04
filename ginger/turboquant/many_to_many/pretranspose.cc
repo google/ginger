@@ -38,7 +38,7 @@ HWY_BEFORE_NAMESPACE();
 
 #include "ginger/turboquant/many_to_many/decode_db-inl.h"
 #include "ginger/turboquant/many_to_many/index_subset.h"
-#include "ginger/turboquant/many_to_many/vec_group-inl.h"
+#include "ginger/turboquant/simd/vec_group-inl.h"
 
 namespace ginger {
 

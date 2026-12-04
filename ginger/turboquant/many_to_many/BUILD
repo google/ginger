@@ -45,23 +45,14 @@ cc_library(
 )
 
 cc_library(
-    name = "vec_group",
-    textual_hdrs = [
-        "vec_group-inl.h",
-        "@highway//:hwy",
-    ],
-    deps = ["//ginger/turboquant/simd:vec_group"],
-)
-
-cc_library(
     name = "decode_db_inl",
     hdrs = ["decode_db-inl.h"],
     deps = [
         ":index_subset",
-        ":vec_group",
         "//ginger/turboquant/codebooks",
         "//ginger/turboquant/layout:dataset_soa",  # buildcleaner: keep
         "//ginger/turboquant/layout:dataset_soa_hdr",
+        "//ginger/turboquant/simd:vec_group",
         "@abseil-cpp//absl/base:prefetch",
         "@abseil-cpp//absl/log:absl_check",
         "@abseil-cpp//absl/types:span",
@@ -73,7 +64,7 @@ cc_library(
     name = "accumulate_inl",
     hdrs = ["accumulate-inl.h"],
     deps = [
-        ":vec_group",
+        "//ginger/turboquant/simd:vec_group",
         "@highway//:hwy",
     ],
 )
@@ -84,7 +75,7 @@ cc_library(
     deps = [
         ":accumulate_inl",
         ":decode_queries",
-        ":vec_group",
+        "//ginger/turboquant/simd:vec_group",
         "@abseil-cpp//absl/log:absl_check",
         "@highway//:hwy",
     ],
@@ -132,23 +123,17 @@ cc_test(
     deps = [
         ":decode_db_inl",
         ":index_subset",
-        ":vec_group",
         "//ginger/internal:gunit_support",
         "//ginger/turboquant/codebooks",
         "//ginger/turboquant/datapoint",
         "//ginger/turboquant/layout:dataset_soa_hdr",
+        "//ginger/turboquant/simd:vec_group",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
         "@highway//:hwy",
         "@highway//:hwy_test_util",
     ],
-)
-
-cc_library(
-    name = "vec_group_inl",
-    hdrs = ["vec_group-inl.h"],
-    deps = ["//ginger/turboquant/simd:vec_group"],
 )
 
 cc_test(
@@ -302,10 +287,10 @@ cc_library(
     deps = [
         ":decode_db_inl",
         ":index_subset",
-        ":vec_group",
         "//ginger/turboquant/codec",
         "//ginger/turboquant/layout:dataset_soa",  # buildcleaner: keep
         "//ginger/turboquant/layout:dataset_soa_hdr",
+        "//ginger/turboquant/simd:vec_group",
         "@abseil-cpp//absl/types:span",
         "@highway//:hwy",
     ],

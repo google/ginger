@@ -45,7 +45,7 @@
 
 #include "ginger/turboquant/codebooks/codebooks.h"
 #include "ginger/turboquant/layout/dataset_soa.h"
-#include "ginger/turboquant/many_to_many/vec_group-inl.h"
+#include "ginger/turboquant/simd/vec_group-inl.h"
 #include "hwy/highway.h"
 
 namespace ginger {

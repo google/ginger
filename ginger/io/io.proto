@@ -59,6 +59,9 @@ message QuantizedDatasetHeader {
   // Where the scaling factors are stored. The dataset is loaded with the same
   // mode. Files without it never use the 3-bit prefix.
   TurboQuantConfig.ScalingStorageMode scaling_storage_mode = 11;
+  // Whether extra-precision (4+k bit) quantization uses the uniform-grid inner
+  // codebook. Files without this field use the non-uniform inner codebook.
+  bool uniform_inner_grid = 12;
 }
 
 message GingerSearcherHeader {

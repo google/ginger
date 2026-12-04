@@ -137,7 +137,6 @@ const CachedDataset* GetCachedDataset(size_t dimensionality,
       *cache_entry.turboquant, kNumDatapoints,
       TurboQuantDatasetOptions{.pad_to_cache_line_size = false,
                                .quantization_bits = quantization_bits,
-                               .store_query_byte_sums = false,
                                .normalized_datapoints = false,
                                .scaling_storage_mode = mode});
   ABSL_CHECK_OK(dataset_or);

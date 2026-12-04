@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "ginger/types.h"
@@ -91,6 +92,11 @@ struct StreamVByteDecoder {
   // decoded to fill the `output_buffer`.
   static void DecodeGaps(absl::Span<const uint8_t> compressed_data,
                          absl::Span<GingerNodeId> output_buffer);
+
+  // Validates a StreamVByte gap stream for `count` neighbors and verifies that
+  // every reconstructed neighbor ID is in `[0, max_node_id)`.
+  static absl::Status ValidateGaps(absl::Span<const uint8_t> compressed_data,
+                                   size_t count, GingerNodeId max_node_id);
 };
 
 }  // namespace ginger

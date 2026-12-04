@@ -76,7 +76,6 @@ TurboQuantDatasetSoA EncodePoints(const TurboQuantCodec& tq,
       TurboQuantDatasetOptions{
           .pad_to_cache_line_size = pad_to_cache_line,
           .quantization_bits = 4,
-          .store_query_byte_sums = false,
           .normalized_datapoints = false,
           .scaling_storage_mode = ScalingStorageMode::kSeparateArray});
   ABSL_CHECK_OK(bp);
@@ -1045,6 +1044,112 @@ TEST(ManyToManyEdgeTest, PartialMicroBatchPadding) {
 
   EXPECT_EQ(max_query_idx_seen, nq - 1);
   EXPECT_THAT(result, testing::Pointwise(PointwiseFloatNearTuple(1e-4f), ref));
+}
+
+void VerifySymmetricVsReference(const TurboQuantDatasetSoA& bp,
+                                const TurboQuantCodec& tq, IndexSubset subset,
+                                ManyToManyTurboQuantWorkspace& workspace,
+                                float tol) {
+  const size_t n = subset.size();
+  std::vector<std::vector<float>> scores(n, std::vector<float>(n, 0.0f));
+  std::vector<std::vector<int>> hits(n, std::vector<int>(n, 0));
+
+  ManyToManyTurboQuantSymmetric(
+      bp, subset,
+      [&](size_t query_idx, absl::Span<const float> row, size_t first_db_idx) {
+        ASSERT_LT(query_idx, n);
+        ASSERT_LE(first_db_idx + row.size(), n);
+        for (size_t i = 0; i < row.size(); ++i) {
+          const size_t peer = first_db_idx + i;
+          ASSERT_NE(peer, query_idx);
+          hits[query_idx][peer]++;
+          scores[query_idx][peer] = row[i];
+        }
+      },
+      workspace);
+
+  const auto ref = ComputeReferenceScores(bp, bp, tq);
+  for (size_t i = 0; i < n; ++i) {
+    EXPECT_EQ(hits[i][i], 0);
+    for (size_t j = 0; j < n; ++j) {
+      if (i == j) continue;
+      ASSERT_EQ(hits[i][j], 1) << "i=" << i << " j=" << j;
+      EXPECT_EQ(scores[i][j], scores[j][i]) << "i=" << i << " j=" << j;
+      EXPECT_NEAR(scores[i][j], ref[subset[i]][subset[j]], tol)
+          << "i=" << i << " j=" << j;
+    }
+  }
+}
+
+TEST(ManyToManySymmetricTest, DimensionsBoundarySizesAndGatheredSubset) {
+  absl::BitGen bitgen;
+  ManyToManyTurboQuantWorkspace workspace;
+  for (size_t dim : {size_t{1}, size_t{17}, size_t{128}, size_t{257}}) {
+    const auto vecs = GenerateRandomVectors(35, dim, bitgen);
+    for (TurboQuantDistanceMetric metric :
+         {TurboQuantDistanceMetric::kDotProductDistance,
+          TurboQuantDistanceMetric::kSquaredL2Distance}) {
+      TurboQuantCodec tq(dim, /*seed=*/42, metric);
+      const TurboQuantDatasetSoA bp = EncodePoints(tq, vecs);
+      VerifySymmetricVsReference(bp, tq, IndexSubset::Contiguous(0, 35),
+                                 workspace, /*tol=*/2e-4f);
+    }
+  }
+
+  const auto vecs = GenerateRandomVectors(600, 64, bitgen);
+  TurboQuantCodec tq(64, /*seed=*/7,
+                     TurboQuantDistanceMetric::kSquaredL2Distance);
+  const TurboQuantDatasetSoA bp = EncodePoints(tq, vecs);
+  for (size_t n : {size_t{0}, size_t{1}, size_t{2}, size_t{17}, size_t{250},
+                   size_t{600}}) {
+    VerifySymmetricVsReference(bp, tq, IndexSubset::Contiguous(0, n), workspace,
+                               /*tol=*/1e-4f);
+  }
+  std::vector<int> gathered = {500, 17, 255, 256, 3, 400, 99, 0, 599, 128};
+  VerifySymmetricVsReference(bp, tq, IndexSubset::Gathered(gathered), workspace,
+                             /*tol=*/1e-4f);
+
+  // Several tiles at a dimensionality where the default query and DB tile
+  // sizes differ.
+  const auto wide_vecs = GenerateRandomVectors(600, 768, bitgen);
+  TurboQuantCodec wide_tq(768, /*seed=*/7,
+                          TurboQuantDistanceMetric::kDotProductDistance);
+  VerifySymmetricVsReference(EncodePoints(wide_tq, wide_vecs), wide_tq,
+                             IndexSubset::Contiguous(0, 600), workspace,
+                             /*tol=*/1e-4f);
+}
+
+TEST(ManyToManySymmetricTest, WorkspaceReuseAndDotSkipsSquaredNorms) {
+  absl::BitGen bitgen;
+  const auto vecs = GenerateRandomVectors(60, 128, bitgen);
+  TurboQuantCodec dot_tq(128, /*seed=*/42,
+                         TurboQuantDistanceMetric::kDotProductDistance);
+  const TurboQuantDatasetSoA dot_bp = EncodePoints(dot_tq, vecs);
+
+  ManyToManyTurboQuantWorkspace workspace;
+  VerifySymmetricVsReference(dot_bp, dot_tq, IndexSubset::Contiguous(0, 60),
+                             workspace, /*tol=*/1e-4f);
+  EXPECT_TRUE(workspace.db_sqr_norms.empty());
+  EXPECT_TRUE(workspace.q_sqr_norms.empty());
+
+  TurboQuantCodec l2_tq(128, /*seed=*/42,
+                        TurboQuantDistanceMetric::kSquaredL2Distance);
+  const TurboQuantDatasetSoA l2_bp = EncodePoints(l2_tq, vecs);
+  VerifySymmetricVsReference(l2_bp, l2_tq, IndexSubset::Contiguous(0, 60),
+                             workspace, /*tol=*/1e-4f);
+  const size_t db_sqr_size = workspace.db_sqr_norms.size();
+  const size_t q_sqr_size = workspace.q_sqr_norms.size();
+  EXPECT_GT(db_sqr_size, 0u);
+  EXPECT_GT(q_sqr_size, 0u);
+
+  const auto hi_vecs = GenerateRandomVectors(20, 1536, bitgen);
+  TurboQuantCodec hi_tq(1536, /*seed=*/42,
+                        TurboQuantDistanceMetric::kSquaredL2Distance);
+  VerifySymmetricVsReference(EncodePoints(hi_tq, hi_vecs), hi_tq,
+                             IndexSubset::Contiguous(0, 20), workspace,
+                             /*tol=*/1e-4f);
+  EXPECT_EQ(workspace.db_sqr_norms.size(), db_sqr_size);
+  EXPECT_EQ(workspace.q_sqr_norms.size(), q_sqr_size);
 }
 
 }  // namespace

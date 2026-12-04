@@ -41,10 +41,9 @@ absl::StatusOr<GingerSearcherConfig> RecommendGingerConfig(
   PipnnConfig& pipnn = *config.mutable_pipnn_config();
   pipnn.set_max_degree(64);
   pipnn.set_num_passes(2);
-  pipnn.set_pruning_strategy(
-      PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY);
+  pipnn.mutable_robust_prune_on_the_fly();
   pipnn.mutable_prune_config()->set_alpha(robust_prune_alpha);
-  for (const int fanout : {10, 3}) {
+  for (const int fanout : kDefaultPipnnFanoutSequence) {
     pipnn.mutable_leader_selection()->add_fanout_sequence(fanout);
   }
 

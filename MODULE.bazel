@@ -109,6 +109,9 @@ cmake(
         "KAMINPAR_64BIT_WEIGHTS": "ON",
         "KAMINPAR_ENABLE_TIMERS": "OFF",
         "KAMINPAR_DOWNLOAD_TBB": "OFF",
+        # Keep KaMinPar from adding -march=native on its own. It still gets
+        # -march=native from the --copt in .bazelrc.
+        "KAMINPAR_BUILD_WITH_MTUNE_NATIVE": "OFF",
         "BUILD_TESTING": "OFF",
     },
     out_static_libs = ["libKaMinPar.a"],

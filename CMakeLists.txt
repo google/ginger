@@ -46,7 +46,18 @@ set(GINGER_DEFAULT_COPTS
   -fno-exceptions
 )
 if(GINGER_ENABLE_MARCH_NATIVE)
-  list(APPEND GINGER_DEFAULT_COPTS -march=native)
+  # Highway compiles each kernel for every target the compiler supports, but a
+  # -march=native binary can only use the targets this CPU supports. On x86,
+  # skip the others, which an older assembler may not even know. -march=native
+  # puts the supported targets into Highway's baseline, except AVX3_ZEN4, which
+  # Highway only picks at runtime on top of AVX3_DL. Other architectures keep
+  # all targets because Highway picks some of them only at runtime, such as
+  # SVE2_128 on Arm. Set for the whole directory so that the dependencies
+  # fetched below, including Highway, match.
+  add_compile_options(-march=native)
+  add_compile_definitions(
+    "HWY_DISABLED_TARGETS=(HWY_ARCH_X86?~(HWY_BASELINE_TARGETS|((HWY_BASELINE_TARGETS&HWY_AVX3_DL)?HWY_AVX3_ZEN4:0)):0)"
+  )
 endif()
 
 if(GINGER_BUILD_TESTING)
@@ -137,6 +148,7 @@ add_library(ginger STATIC
   "ginger/graph/compression/streamvbyte_codec.cc"
   "ginger/graph/graph_stats.cc"
   "ginger/internal/array_io.cc"
+  "ginger/internal/validation.cc"
   "ginger/io/index_io.cc"
   "ginger/io/io.cc"
   "ginger/io/serialization.cc"
@@ -160,7 +172,9 @@ add_library(ginger STATIC
   "ginger/search/beam_search.cc"
   "ginger/searcher.cc"
   "ginger/searcher_builder.cc"
+  "ginger/searcher_builder_validation.cc"
   "ginger/turboquant/chamfer/chamfer.cc"
+  "ginger/turboquant/chamfer/chamfer_amx.cc"
   "ginger/turboquant/chamfer/point_cloud_query.cc"
   "ginger/turboquant/codec/codec.cc"
   "ginger/turboquant/datapoint/encode_datapoint.cc"
@@ -203,9 +217,11 @@ add_library(ginger STATIC
   "ginger/graph/varint.h"
   "ginger/internal/array_io.h"
   "ginger/internal/parallel_for_with_status.h"
+  "ginger/internal/per_worker.h"
   "ginger/internal/portable_random.h"
   "ginger/internal/scheduler_reference_stub.h"
   "ginger/internal/searcher_access.h"
+  "ginger/internal/validation.h"
   "ginger/io/index_io.h"
   "ginger/io/io.h"
   "ginger/io/serialization.h"
@@ -234,6 +250,7 @@ add_library(ginger STATIC
   "ginger/searcher.h"
   "ginger/searcher_builder.h"
   "ginger/turboquant/chamfer/chamfer.h"
+  "ginger/turboquant/chamfer/chamfer_amx.h"
   "ginger/turboquant/chamfer/point_cloud_query.h"
   "ginger/turboquant/codebooks/centroid_tables.h"
   "ginger/turboquant/codebooks/codebooks.h"
@@ -241,6 +258,7 @@ add_library(ginger STATIC
   "ginger/turboquant/codebooks/codebooks_12bit.h"
   "ginger/turboquant/codebooks/codebooks_8bit.h"
   "ginger/turboquant/codebooks/piecewise_cubic.h"
+  "ginger/turboquant/codebooks/uniform_grid.h"
   "ginger/turboquant/codec/codec.h"
   "ginger/turboquant/datapoint/datapoint.h"
   "ginger/turboquant/datapoint/encode_datapoint.h"
@@ -257,7 +275,6 @@ add_library(ginger STATIC
   "ginger/turboquant/many_to_many/many_to_many_topk.h"
   "ginger/turboquant/many_to_many/many_to_many_turboquant.h"
   "ginger/turboquant/many_to_many/pretranspose.h"
-  "ginger/turboquant/many_to_many/vec_group-inl.h"
   "ginger/turboquant/pipnn/assign_leaders.h"
   "ginger/turboquant/pipnn/process_leaf.h"
   "ginger/turboquant/pipnn/robust_prune.h"
@@ -323,6 +340,7 @@ target_link_libraries(ginger
     KaMinPar::KaMinPar
     parlay::parlay
     protobuf::libprotobuf
+    TBB::tbb
   PRIVATE
     ${GINGER_DEFAULT_LINKOPTS}
 )
@@ -413,6 +431,7 @@ if(GINGER_BUILD_TESTING)
     DEPS
       ginger::ginger
       absl::span
+      hwy::hwy
   )
 
   ginger_cc_test(
@@ -442,6 +461,7 @@ if(GINGER_BUILD_TESTING)
     DEPS
       ginger::ginger
       absl::span
+      absl::status
       absl::strings
   )
 
@@ -463,6 +483,7 @@ if(GINGER_BUILD_TESTING)
     DEPS
       ginger::ginger
       absl::span
+      absl::status
       absl::statusor
       hwy::hwy
       hwy::hwy_test
@@ -485,6 +506,23 @@ if(GINGER_BUILD_TESTING)
     DEPS
       ginger::ginger
       absl::span
+  )
+
+  ginger_cc_test(
+    NAME internal_validation_test
+    SRCS "ginger/internal/validation_test.cc"
+    DEPS
+      ginger::ginger
+      absl::status
+  )
+
+  ginger_cc_test(
+    NAME internal_per_worker_test
+    SRCS "ginger/internal/per_worker_test.cc"
+    DEPS
+      ginger::ginger
+      absl::core_headers
+      parlay::parlay
   )
 
   ginger_cc_test(
@@ -640,6 +678,7 @@ if(GINGER_BUILD_TESTING)
       absl::algorithm_container
       absl::random_random
       absl::span
+      parlay::parlay
   )
 
   ginger_cc_test(
@@ -677,18 +716,36 @@ if(GINGER_BUILD_TESTING)
   )
 
   ginger_cc_test(
+    NAME turboquant_chamfer_amx_test
+    SRCS "ginger/turboquant/chamfer/chamfer_amx_test.cc"
+    DEPS
+      ginger::ginger
+      absl::absl_check
+      absl::span
+      absl::strings
+      hwy::hwy
+  )
+
+  ginger_cc_test(
     NAME turboquant_chamfer_test
     SRCS "ginger/turboquant/chamfer/chamfer_test.cc"
     DEPS
       ginger::ginger
       absl::absl_check
       absl::span
+      absl::status
       absl::strings
   )
 
   ginger_cc_test(
     NAME turboquant_codebooks_piecewise_cubic_test
     SRCS "ginger/turboquant/codebooks/piecewise_cubic_test.cc"
+    DEPS ginger::ginger
+  )
+
+  ginger_cc_test(
+    NAME turboquant_codebooks_uniform_grid_test
+    SRCS "ginger/turboquant/codebooks/uniform_grid_test.cc"
     DEPS ginger::ginger
   )
 
@@ -762,7 +819,6 @@ if(GINGER_BUILD_TESTING)
     DEPS
       ginger::ginger
       absl::absl_check
-      absl::absl_log
       absl::flat_hash_map
       absl::no_destructor
       absl::random_random
@@ -863,11 +919,19 @@ if(GINGER_BUILD_TESTING)
     DEPS
       ginger::ginger
       absl::absl_check
-      absl::absl_log
       absl::core_headers
       absl::random_random
       absl::span
       absl::status
+  )
+
+  ginger_cc_test(
+    NAME turboquant_scoring_simd_helpers_test
+    SRCS "ginger/turboquant/scoring/simd_helpers_test.cc"
+    DEPS
+      ginger::ginger
+      hwy::hwy
+      hwy::hwy_test
   )
 
   ginger_cc_test(
@@ -890,6 +954,7 @@ if(GINGER_BUILD_TESTING)
     SRCS "ginger/vamana/index_builder_test.cc"
     DEPS
       ginger::ginger
+      absl::algorithm_container
       absl::span
       absl::status
       absl::time
@@ -954,7 +1019,6 @@ if(GINGER_BUILD_EXAMPLES)
       absl::span
       absl::status
       absl::status_macros
-      protobuf::libprotobuf
   )
 endif()
 

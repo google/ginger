@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/optimization.h"
@@ -71,8 +72,17 @@ class FlatGraph {
     return *this;
   }
 
-  FlatGraph(FlatGraph&&) noexcept = default;
-  FlatGraph& operator=(FlatGraph&&) noexcept = default;
+  FlatGraph(FlatGraph&& other) noexcept
+      : num_nodes_(std::exchange(other.num_nodes_, 0)),
+        max_degree_(std::exchange(other.max_degree_, 0)),
+        data_(std::move(other.data_)) {}
+
+  FlatGraph& operator=(FlatGraph&& other) noexcept {
+    num_nodes_ = std::exchange(other.num_nodes_, 0);
+    max_degree_ = std::exchange(other.max_degree_, 0);
+    data_ = std::move(other.data_);
+    return *this;
+  }
 
   // Returns the degree of node_id.
   GingerNodeId Degree(GingerNodeId node_id) const {

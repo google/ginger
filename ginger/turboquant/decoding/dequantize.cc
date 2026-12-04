@@ -16,9 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
-#include "absl/log/absl_log.h"
 #include "absl/log/absl_check.h"
 #include "absl/types/span.h"
 #include "ginger/turboquant/codebooks/centroid_tables.h"
@@ -43,10 +41,10 @@ namespace HWY_NAMESPACE {
 namespace {
 
 namespace hn = hwy::HWY_NAMESPACE;
-using ::ginger::turboquant_internal::PositiveCentroidTable;
-using ::ginger::turboquant_internal::SignedCentroidTable;
+using turboquant_internal::DecodeSingleDim;
+using turboquant_internal::LloydCodebook;
 using turboquant_internal::LoadPackedBits;
-using turboquant_internal::LookupCentroid;
+using turboquant_internal::UniformGridCodebook;
 
 void DequantizeToRotatedSpace4BitOnlyImpl(
     int dimensionality, const uint8_t* HWY_RESTRICT quantized_data,
@@ -85,14 +83,13 @@ void DequantizeToRotatedSpace4BitOnlyImpl(
   }
 }
 
-template <int kBitsPerDim>
+template <class Codebook>
 void DequantizeToRotatedSpace4PlusKBitImpl(int dimensionality,
                                            const uint8_t* HWY_RESTRICT dp_quant,
                                            const uint8_t* HWY_RESTRICT dp_extra,
                                            float scale,
                                            float* HWY_RESTRICT output) {
-  static_assert(kBitsPerDim >= 1 &&
-                (kBitsPerDim <= 4 || kBitsPerDim == 6 || kBitsPerDim == 8));
+  constexpr int kBitsPerDim = Codebook::kBitsPerDim;
   using Float = hn::ScalableTag<float>;
   using Int32 = hn::ScalableTag<int32_t>;
   using UInt32 = hn::ScalableTag<uint32_t>;
@@ -101,10 +98,6 @@ void DequantizeToRotatedSpace4PlusKBitImpl(int dimensionality,
   const UInt32 du;
   const size_t N = hn::Lanes(df);
 
-  static constexpr SignedCentroidTable<kBitsPerDim> signed_centroids{};
-  static constexpr PositiveCentroidTable<(kBitsPerDim <= 2 ? kBitsPerDim : 1)>
-      pos_centroids{};
-
   const auto v_scale = hn::Set(df, scale);
 
   const size_t simd_end = hwy::RoundDownTo(dimensionality, N);
@@ -112,59 +105,32 @@ void DequantizeToRotatedSpace4PlusKBitImpl(int dimensionality,
   for (; d < simd_end; d += N) {
     const auto codes = LoadPackedBits<4>(du, dp_quant, d);
     const auto extra = LoadPackedBits<kBitsPerDim>(du, dp_extra, d);
-    const auto centroid_v = LookupCentroid<kBitsPerDim>(
-        df, du, di, codes, extra, pos_centroids.table, signed_centroids.table);
+    const auto centroid_v = Codebook::LookupSimd(df, du, di, codes, extra);
     hn::StoreU(hn::Mul(centroid_v, v_scale), df, output + d);
   }
 
   // Tail.
   for (; d < static_cast<size_t>(dimensionality); ++d) {
-    const uint8_t byte = dp_quant[d >> 1];
-    const uint8_t base_code = (d & 1) ? (byte >> 4) : (byte & 0xF);
-    const int bit = d * kBitsPerDim;
-    uint16_t two_bytes = 0;
-    memcpy(&two_bytes, dp_extra + (bit >> 3), 2);
-    const uint8_t extra_val =
-        (two_bytes >> (bit & 7)) & ((1 << kBitsPerDim) - 1);
-    float centroid_val = signed_centroids.Get(base_code, extra_val);
-    output[d] = centroid_val * scale;
+    const auto [base_code, extra_val] =
+        DecodeSingleDim<kBitsPerDim>(dp_quant, dp_extra, d);
+    output[d] = Codebook::LookupScalar(base_code, extra_val) * scale;
   }
 }
 
 void DequantizeToRotatedSpace4PlusKBitDispatch(
     int dimensionality, const uint8_t* HWY_RESTRICT dp_quant,
     const uint8_t* HWY_RESTRICT dp_extra, int extra_bits_per_dim, float scale,
-    float* HWY_RESTRICT output) {
-  switch (extra_bits_per_dim) {
-    case 1:
-      DequantizeToRotatedSpace4PlusKBitImpl<1>(dimensionality, dp_quant,
-                                               dp_extra, scale, output);
-      break;
-    case 2:
-      DequantizeToRotatedSpace4PlusKBitImpl<2>(dimensionality, dp_quant,
-                                               dp_extra, scale, output);
-      break;
-    case 3:
-      DequantizeToRotatedSpace4PlusKBitImpl<3>(dimensionality, dp_quant,
-                                               dp_extra, scale, output);
-      break;
-    case 4:
-      DequantizeToRotatedSpace4PlusKBitImpl<4>(dimensionality, dp_quant,
-                                               dp_extra, scale, output);
-      break;
-    case 6:
-      DequantizeToRotatedSpace4PlusKBitImpl<6>(dimensionality, dp_quant,
-                                               dp_extra, scale, output);
-      break;
-    case 8:
-      DequantizeToRotatedSpace4PlusKBitImpl<8>(dimensionality, dp_quant,
-                                               dp_extra, scale, output);
-      break;
-    default:
-      ABSL_LOG(FATAL) << "Unsupported extra_bits_per_dim: "
-                      << extra_bits_per_dim
-                      << ". Supported values are 1, 2, 3, 4, 6, 8.";
-  }
+    float* HWY_RESTRICT output, bool uniform_inner_grid) {
+  ::ginger::turboquant_internal::DispatchExtraBits(
+      extra_bits_per_dim, [&](auto k) {
+        if (uniform_inner_grid) {
+          DequantizeToRotatedSpace4PlusKBitImpl<UniformGridCodebook<k.value>>(
+              dimensionality, dp_quant, dp_extra, scale, output);
+        } else {
+          DequantizeToRotatedSpace4PlusKBitImpl<LloydCodebook<k.value>>(
+              dimensionality, dp_quant, dp_extra, scale, output);
+        }
+      });
 }
 
 }  // namespace
@@ -190,11 +156,13 @@ void DequantizeToRotatedSpace4BitOnly(int dimensionality,
 void DequantizeToRotatedSpace4PlusKBit(
     int dimensionality, absl::Span<const uint8_t> quantized_data,
     absl::Span<const uint8_t> extra_precision_data, int extra_bits_per_dim,
-    float norm_scaling_factor_4plusk, absl::Span<float> output) {
+    float norm_scaling_factor_4plusk, absl::Span<float> output,
+    bool uniform_inner_grid) {
   ABSL_CHECK_EQ(output.size(), dimensionality);
   HWY_DYNAMIC_DISPATCH(DequantizeToRotatedSpace4PlusKBitDispatch)
   (dimensionality, quantized_data.data(), extra_precision_data.data(),
-   extra_bits_per_dim, norm_scaling_factor_4plusk, output.data());
+   extra_bits_per_dim, norm_scaling_factor_4plusk, output.data(),
+   uniform_inner_grid);
 }
 
 void DequantizeToRotatedSpace(size_t dimensionality, int extra_bits_per_dim,
@@ -226,14 +194,16 @@ void DequantizeToRotatedSpace(size_t dimensionality, int extra_bits_per_dim,
                        restored);
     DequantizeToRotatedSpace4PlusKBit(
         kScaleBitDims, restored, extra, extra_bits_per_dim,
-        datapoint.norm_scaling_factor_4plusk, output.first(kScaleBitDims));
+        datapoint.norm_scaling_factor_4plusk, output.first(kScaleBitDims),
+        datapoint.uniform_inner_grid);
     d = kScaleBitDims;
     codes = codes.subspan(kScaleBitBytes);
     extra = extra.subspan(kScaleBitDims * extra_bits_per_dim / 8);
   }
   DequantizeToRotatedSpace4PlusKBit(
       dimensionality - d, codes, extra, extra_bits_per_dim,
-      datapoint.norm_scaling_factor_4plusk, output.subspan(d));
+      datapoint.norm_scaling_factor_4plusk, output.subspan(d),
+      datapoint.uniform_inner_grid);
 }
 
 }  // namespace ginger

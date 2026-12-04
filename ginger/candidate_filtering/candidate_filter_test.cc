@@ -203,7 +203,8 @@ TEST(BeamMeanThresholdPolicyTest, EmptyBeamWithZeroMinBeamSize_ReturnsZero) {
 TEST(CandidateFilterTest, EmptyCandidates_ReturnsEmpty) {
   CandidateFilter filter(DummyDistanceComputer{}, MockThresholdPolicy{});
   std::vector<DistanceAndId> candidates;
-  auto survivors = filter.FilterCandidates(absl::MakeSpan(candidates));
+  auto survivors =
+      filter.FilterCandidates(absl::MakeSpan(candidates), /*beam=*/{});
   EXPECT_TRUE(survivors.empty());
 }
 
@@ -215,7 +216,8 @@ TEST(CandidateFilterTest, PolicyShouldFilterFalse_AllSurvive) {
   CandidateFilter filter(DummyDistanceComputer{}, mock_policy);
   std::vector<DistanceAndId> candidates = {{-1.0f, 1}, {-1.0f, 2}};
 
-  auto survivors = filter.FilterCandidates(absl::MakeSpan(candidates));
+  auto survivors =
+      filter.FilterCandidates(absl::MakeSpan(candidates), /*beam=*/{});
   EXPECT_EQ(survivors.size(), 2);
   EXPECT_EQ(filter.policy().update_before_calls, 1);
 }
@@ -229,7 +231,8 @@ TEST(CandidateFilterTest, PolicyShouldFilterTrue_FiltersAboveThreshold) {
   CandidateFilter filter(DummyDistanceComputer{}, mock_policy);
   std::vector<DistanceAndId> candidates = {{-1.0f, 1}, {-1.0f, 2}, {-1.0f, 3}};
 
-  auto survivors = filter.FilterCandidates(absl::MakeSpan(candidates));
+  auto survivors =
+      filter.FilterCandidates(absl::MakeSpan(candidates), /*beam=*/{});
   EXPECT_EQ(survivors.size(), 2);
   EXPECT_EQ(survivors[0].id, 1);
   EXPECT_EQ(survivors[1].id, 2);

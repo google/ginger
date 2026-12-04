@@ -28,11 +28,11 @@
 namespace ginger::io {
 
 // Loading checks that a file is a Ginger index in a supported format version
-// and that its entries agree with their headers: entry sizes match, flat graph
-// neighbor IDs are valid nodes, compressed graph offsets are non-decreasing,
-// and the inverse reordering is a permutation. This catches truncated and
-// corrupted files. Compressed neighbor lists and dataset values are not
-// checked, so only load files from trusted sources.
+// and that its entries agree with their headers: entry sizes match, flat and
+// compressed graph neighbor lists and IDs are valid, compressed graph offsets
+// are non-decreasing, and the inverse reordering is a permutation. This catches
+// truncated and corrupted files. Dataset values are not checked, so only load
+// files from trusted sources.
 
 // Saves and loads a `FlatGraph` in a single file at `path`.
 absl::Status SaveFlatGraph(const FlatGraph& graph, absl::string_view path);
@@ -60,8 +60,8 @@ absl::Status SaveGingerSearcher(const GingerSearcher& searcher,
 // attached directly without further permutation. Callers can attach omitted
 // datasets before calling `Build()`. Attached datasets must contain the exact
 // same points in the original pre-reordering ID order. `Build()` returns
-// `absl::FailedPreconditionError` if an attached float dataset does not match
-// the one the index was built from.
+// `absl::InvalidArgumentError` if an attached float dataset does not match the
+// one the index was built from.
 absl::StatusOr<GingerSearcherBuilder> LoadGingerSearcherBuilder(
     absl::string_view path);
 

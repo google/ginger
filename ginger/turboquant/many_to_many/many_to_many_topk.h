@@ -124,6 +124,14 @@ absl::Span<const TopKResult> ManyToManyTurboQuantTopK(
     int k, ManyToManyTopKState& state,
     absl::Span<const float> initial_thresholds = {});
 
+// Symmetric all-pairs top-k over `subset` of `points`, excluding self-matches.
+// Evaluates each unordered pair once via the upper triangle and updates both
+// endpoints. Follows the same `state` and `initial_thresholds` contract as the
+// stateful `ManyToManyTurboQuantTopK` overloads above.
+absl::Span<const TopKResult> ManyToManyTurboQuantSymmetricTopK(
+    const TurboQuantDatasetSoA& points, IndexSubset subset, int k,
+    ManyToManyTopKState& state, absl::Span<const float> initial_thresholds);
+
 }  // namespace ginger
 
 #endif  // GINGER_TURBOQUANT_MANY_TO_MANY_MANY_TO_MANY_TOPK_H_

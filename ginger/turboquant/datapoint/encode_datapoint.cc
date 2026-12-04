@@ -35,6 +35,7 @@
 #include "ginger/turboquant/codebooks/codebooks_10bit.h"
 #include "ginger/turboquant/codebooks/codebooks_12bit.h"
 #include "ginger/turboquant/codebooks/codebooks_8bit.h"
+#include "ginger/turboquant/codebooks/uniform_grid.h"
 #include "ginger/turboquant/layout/norm_storage.h"
 #include "ginger/turboquant/rotation/rotation.h"
 #include "ginger/turboquant/types/quantization_bits.h"
@@ -318,10 +319,26 @@ uint16_t ApplyThreeBitPrefix(absl::Span<uint8_t> codes,
   return low_bits;
 }
 
-absl::StatusOr<std::pair<float, float>> EncodeDatapoint4PlusKBits(
+FourPlusKBitResult FourPlusKBitUniformGridEncoding(
+    float value, const turboquant_codebooks::UniformGridParams& grid) {
+  const uint8_t four_bit_encoding =
+      turboquant_codebooks::FourBitEncoding(value);
+  const int base_idx = MaskBucket(four_bit_encoding);
+  const uint8_t sub_idx = grid.Quantize(std::abs(value), base_idx);
+  const float centroid = grid.Centroid(base_idx, sub_idx);
+  return FourPlusKBitResult{
+      .base_code = four_bit_encoding,
+      .sub_index = sub_idx,
+      .centroid_sq_value_4bit =
+          turboquant_codebooks::kSquaredCentroids[base_idx],
+      .centroid_sq_value_4plusk = centroid * centroid};
+}
+
+template <typename EncodeDimFn>
+std::pair<float, float> EncodeDatapoint4PlusKBitsLoop(
     absl::Span<const float> rotated_coordinates,
     absl::Span<uint8_t> output_coordinates, int extra_bits_per_dim,
-    absl::Span<uint8_t> output_extra_precision_data) {
+    absl::Span<uint8_t> output_extra_precision_data, EncodeDimFn encode_dim) {
   const int dimension = rotated_coordinates.size();
   if (extra_bits_per_dim > 0) {
     std::fill(output_extra_precision_data.begin(),
@@ -332,8 +349,7 @@ absl::StatusOr<std::pair<float, float>> EncodeDatapoint4PlusKBits(
   float quantized_sqr_norm_4plusk = 0.0;
   int current_bit = 0;
   for (int i = 0; i < dimension; ++i) {
-    auto result =
-        FourPlusKBitEncoding(rotated_coordinates[i], extra_bits_per_dim);
+    auto result = encode_dim(rotated_coordinates[i]);
 
     if (i % 2 == 0) {
       output_coordinates[i / 2] = result.base_code;
@@ -360,6 +376,26 @@ absl::StatusOr<std::pair<float, float>> EncodeDatapoint4PlusKBits(
   return std::make_pair(quantized_sqr_norm_4bit, quantized_sqr_norm_4plusk);
 }
 
+absl::StatusOr<std::pair<float, float>> EncodeDatapoint4PlusKBits(
+    absl::Span<const float> rotated_coordinates,
+    absl::Span<uint8_t> output_coordinates, int extra_bits_per_dim,
+    absl::Span<uint8_t> output_extra_precision_data, bool uniform_inner_grid) {
+  if (uniform_inner_grid && extra_bits_per_dim > 0) {
+    const auto& grid =
+        turboquant_codebooks::UniformGridForBits(extra_bits_per_dim);
+    return EncodeDatapoint4PlusKBitsLoop(
+        rotated_coordinates, output_coordinates, extra_bits_per_dim,
+        output_extra_precision_data, [&](float value) {
+          return FourPlusKBitUniformGridEncoding(value, grid);
+        });
+  }
+  return EncodeDatapoint4PlusKBitsLoop(
+      rotated_coordinates, output_coordinates, extra_bits_per_dim,
+      output_extra_precision_data, [&](float value) {
+        return FourPlusKBitEncoding(value, extra_bits_per_dim);
+      });
+}
+
 }  // namespace
 
 size_t GetExtraPrecisionBytes(size_t dimensionality, int extra_bits_per_dim) {
@@ -380,12 +416,14 @@ size_t GetExtraPrecisionBytes(size_t dimensionality, int extra_bits_per_dim,
 
 namespace internal {
 
-absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
-    absl::Span<const float> coordinates, absl::Span<uint8_t> output_coordinates,
-    int quantization_bits, absl::Span<uint8_t> output_extra_precision_data,
+namespace {
+
+absl::Status ValidateEncodeDatapointInputs(
+    absl::Span<const float> coordinates,
+    absl::Span<const uint8_t> output_coordinates,
+    absl::Span<const uint8_t> output_extra_precision_data,
     size_t dimensionality, size_t num_bytes_per_datapoint,
-    size_t turboslice_dimensionality, const HadamardAndMatrixRotation& rotation,
-    bool has_3bit_prefix) {
+    size_t turboslice_dimensionality, const EncodeDatapointOptions& options) {
   if (coordinates.size() != dimensionality) {
     return absl::InvalidArgumentError(
         "Datapoint dimensionality does not match dimensionality.");
@@ -403,16 +441,43 @@ absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
         "Output coordinates size does not match number of bytes per "
         "datapoint.");
   }
-  if (has_3bit_prefix && dimensionality < kScaleBitDims) {
+  if (options.has_3bit_prefix && dimensionality < kScaleBitDims) {
     return absl::InvalidArgumentError(
         "3-bit prefix encoding needs at least kScaleBitDims dimensions.");
   }
-  if (has_3bit_prefix && turboslice_dimensionality > 0 &&
+  if (options.has_3bit_prefix && turboslice_dimensionality > 0 &&
       turboslice_dimensionality < kScaleBitDims) {
     return absl::InvalidArgumentError(
         "3-bit prefix encoding needs at least kScaleBitDims TurboSlice "
         "dimensions.");
   }
+  ABSL_RETURN_IF_ERROR(ValidateTurboQuantBits(options.quantization_bits));
+  const int extra_bits_per_dim = options.quantization_bits - 4;
+  if (extra_bits_per_dim > 0) {
+    const size_t extra_bits_size = GetExtraPrecisionBytes(
+        dimensionality, extra_bits_per_dim, options.has_3bit_prefix);
+    if (output_extra_precision_data.size() != extra_bits_size) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Output extra data span has wrong size for 4+", extra_bits_per_dim,
+          " bit encoding. Expected: ", extra_bits_size,
+          " Got: ", output_extra_precision_data.size()));
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
+    absl::Span<const float> coordinates, absl::Span<uint8_t> output_coordinates,
+    absl::Span<uint8_t> output_extra_precision_data, size_t dimensionality,
+    size_t num_bytes_per_datapoint, size_t turboslice_dimensionality,
+    const HadamardAndMatrixRotation& rotation,
+    const EncodeDatapointOptions& options) {
+  ABSL_RETURN_IF_ERROR(ValidateEncodeDatapointInputs(
+      coordinates, output_coordinates, output_extra_precision_data,
+      dimensionality, num_bytes_per_datapoint, turboslice_dimensionality,
+      options));
 
   const float sqr_norm =
       Eigen::Map<Eigen::VectorXf>(const_cast<float*>(coordinates.data()),
@@ -422,18 +487,7 @@ absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
   if (!std::isfinite(sqr_norm)) {
     return absl::InvalidArgumentError("Infinite norm");
   }
-  const int extra_bits_per_dim = quantization_bits - 4;
-  ABSL_RETURN_IF_ERROR(ValidateTurboQuantBits(quantization_bits));
-  if (extra_bits_per_dim > 0) {
-    const size_t extra_bits_size = GetExtraPrecisionBytes(
-        dimensionality, extra_bits_per_dim, has_3bit_prefix);
-    if (output_extra_precision_data.size() != extra_bits_size) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Output extra data span has wrong size for 4+", extra_bits_per_dim,
-          " bit encoding. Expected: ", extra_bits_size,
-          " Got: ", output_extra_precision_data.size()));
-    }
-  }
+  const int extra_bits_per_dim = options.quantization_bits - 4;
   if (sqr_norm == 0.0f) {
     std::fill(output_coordinates.begin(), output_coordinates.end(), 0);
     if (extra_bits_per_dim > 0) {
@@ -454,14 +508,16 @@ absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
     quantized_sqr_norm_4bit = HWY_DYNAMIC_DISPATCH(FourBitEncodeImpl)(
         rotated_coordinates.data(), dimensionality, output_coordinates.data());
   } else {
-    ABSL_ASSIGN_OR_RETURN((auto [sq_4bit, sq_4plusk]),
-                          EncodeDatapoint4PlusKBits(
-                              rotated_coordinates, output_coordinates,
-                              extra_bits_per_dim, output_extra_precision_data));
+    ABSL_ASSIGN_OR_RETURN(
+        (auto [sq_4bit, sq_4plusk]),
+        EncodeDatapoint4PlusKBits(rotated_coordinates, output_coordinates,
+                                  extra_bits_per_dim,
+                                  output_extra_precision_data,
+                                  options.uniform_inner_grid));
     quantized_sqr_norm_4bit = sq_4bit;
     quantized_sqr_norm_4plusk = sq_4plusk;
   }
-  if (has_3bit_prefix) {
+  if (options.has_3bit_prefix) {
     const uint16_t low_bits =
         ApplyThreeBitPrefix(output_coordinates, quantized_sqr_norm_4bit);
     // Only the 4-bit codes lose the bucket LSBs. Keep them after the packed
@@ -474,7 +530,7 @@ absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
   }
 
   const float scale4 = (norm / std::sqrt(quantized_sqr_norm_4bit)) *
-                       debiasing_4bit(dimensionality, has_3bit_prefix);
+                       debiasing_4bit(dimensionality, options.has_3bit_prefix);
   const float scale4pk = extra_bits_per_dim > 0
                              ? (norm / std::sqrt(quantized_sqr_norm_4plusk)) *
                                    kDebiasing4PlusKBit[extra_bits_per_dim - 1]
@@ -486,7 +542,7 @@ absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
     const size_t turboslice_bytes = turboslice_dimensionality / 2;
     for (size_t b = 0; b < turboslice_bytes; ++b) {
       const uint8_t byte = output_coordinates[b];
-      const bool use_3bit = has_3bit_prefix && b < kScaleBitBytes;
+      const bool use_3bit = options.has_3bit_prefix && b < kScaleBitBytes;
       quantized_sqr_norm_turboslice +=
           turboquant_codebooks::kSquaredCentroids[byte & 7] +
           (use_3bit
@@ -499,7 +555,7 @@ absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
           [output_coordinates[turboslice_bytes] & 7];
     }
     const float debiasing_turboslice =
-        debiasing_4bit(turboslice_dimensionality, has_3bit_prefix);
+        debiasing_4bit(turboslice_dimensionality, options.has_3bit_prefix);
     scale4_turboslice = (norm / std::sqrt(quantized_sqr_norm_turboslice)) *
                         debiasing_turboslice;
   }
@@ -512,29 +568,6 @@ absl::StatusOr<EncodeDatapointResult> EncodeDatapointStructured(
 }
 
 }  // namespace internal
-
-int32_t ComputeQueryByteSum(size_t dimensionality,
-                            absl::Span<const uint8_t> quantized_data,
-                            bool has_3bit_prefix) {
-  ABSL_DCHECK_GE(quantized_data.size(),
-                 hwy::DivCeil(dimensionality, size_t{2}));
-  int32_t byte_sum = 0;
-  const size_t num_full_bytes = dimensionality / 2;
-  for (size_t i = 0; i < num_full_bytes; ++i) {
-    const uint8_t byte = quantized_data[i];
-    const bool use_3bit = has_3bit_prefix && i < kScaleBitBytes;
-    byte_sum +=
-        turboquant_codebooks::kTurboQuantCentroidsInt8[byte & 0xF] +
-        (use_3bit
-             ? turboquant_codebooks::kTurboQuant3BitCentroidsInt8[byte >> 4]
-             : turboquant_codebooks::kTurboQuantCentroidsInt8[byte >> 4]);
-  }
-  if (dimensionality % 2 != 0) {
-    byte_sum += turboquant_codebooks::kTurboQuantCentroidsInt8
-        [quantized_data[num_full_bytes] & 0xF];
-  }
-  return byte_sum;
-}
 
 }  // namespace ginger
 #endif  // HWY_ONCE

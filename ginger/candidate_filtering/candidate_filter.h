@@ -140,16 +140,18 @@ class CandidateFilter {
   // Convenience operator() to allow CandidateFilter to be used directly as a
   // DistanceComparator in NavigationBeamSearch.
   absl::Span<DistanceAndId> operator()(absl::Span<DistanceAndId> candidates,
-                                       absl::Span<const BeamEntry> beam = {}) {
+                                       absl::Span<const BeamEntry> beam) {
     return FilterCandidates(candidates, beam);
   }
 
   // Filters candidates using approximate distances. Candidates with approximate
   // distance >= the current threshold are removed via in-place compaction.
-  // Returns a subspan of `candidates` containing only the survivors.
+  // `beam` is the current search beam that the `ThresholdPolicy` derives its
+  // threshold from. Returns a subspan of `candidates` containing only the
+  // survivors.
   absl::Span<DistanceAndId> FilterCandidates(
       absl::Span<DistanceAndId> candidates,
-      absl::Span<const BeamEntry> beam = {}) {
+      absl::Span<const BeamEntry> beam) {
     if (candidates.empty()) return candidates;
 
     num_filter_computations_ +=

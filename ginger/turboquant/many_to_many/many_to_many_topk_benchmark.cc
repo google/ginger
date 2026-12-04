@@ -186,6 +186,42 @@ BENCHMARK(BM_ManyToManyTopK)
     ->Apply(TopKArgs)
     ->ArgNames({"dim", "num_db", "num_queries", "k"});
 
+void SymmetricTopKArgs(benchmark::Benchmark* b) {
+  for (int dim : {256, 768}) {
+    for (int n : {500, 768, 1024, 2000}) {
+      for (int k : {20, 100, 200}) {
+        b->Args({dim, n, k});
+      }
+    }
+  }
+}
+
+void BM_ManyToManySymmetricTopK(benchmark::State& state) {
+  hwy::GetChosenTarget().Update(hwy::SupportedTargets());
+  const size_t dim = state.range(0);
+  const size_t n = state.range(1);
+  const int k = state.range(2);
+
+  auto* data = GetSharedData(dim, n, n);
+  ManyToManyTopKState topk_state;
+
+  for (auto _ : state) {
+    auto results = ManyToManyTurboQuantSymmetricTopK(
+        *data->db_points, IndexSubset::Contiguous(0, n), k, topk_state,
+        /*initial_thresholds=*/{});
+    benchmark::DoNotOptimize(results);
+  }
+
+  state.counters["num_points"] = n;
+  state.counters["k"] = k;
+  state.counters["EffectivePairs/sec"] =
+      benchmark::Counter(n * n, benchmark::Counter::kIsIterationInvariantRate);
+}
+
+BENCHMARK(BM_ManyToManySymmetricTopK)
+    ->Apply(SymmetricTopKArgs)
+    ->ArgNames({"dim", "num_points", "k"});
+
 }  // namespace
 }  // namespace ginger
 

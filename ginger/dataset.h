@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -48,6 +49,7 @@ constexpr size_t CoordinateSizeInBytes(CoordinateType coordinate_type) {
     case CoordinateType::kUint8:
       return sizeof(uint8_t);
   }
+  ABSL_UNREACHABLE();
 }
 
 template <typename T>
@@ -72,6 +74,7 @@ constexpr absl::string_view CoordinateTypeName(CoordinateType coordinate_type) {
     case CoordinateType::kUint8:
       return "uint8";
   }
+  ABSL_UNREACHABLE();
 }
 
 template <typename T>

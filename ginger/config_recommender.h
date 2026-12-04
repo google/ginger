@@ -20,6 +20,16 @@
 
 namespace ginger {
 
+// The RobustPrune alpha to pass to `RecommendGingerConfig` when nothing is
+// known about the data. Values between 1.05 and 1.2 usually work well; see
+// docs/tuning.md.
+inline constexpr float kDefaultRobustPruneAlpha = 1.08f;
+
+// The value of `PipnnConfig.leader_selection.fanout_sequence` that works well
+// for both quality and build time. `RecommendGingerConfig` uses it, and it is
+// a good choice for `BuildPipnnKnnGraph`, where the field has no default.
+inline constexpr int kDefaultPipnnFanoutSequence[] = {10, 3};
+
 // Recommends a searcher configuration for a float dataset with
 // `dimensionality` dimensions. The distance metric and the RobustPrune alpha
 // depend on the data and are not inferred. Byte (int8/uint8) datasets are not

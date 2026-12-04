@@ -35,7 +35,7 @@ if (!google::protobuf::TextFormat::ParseFromString(
             max_degree: 64
             num_passes: 2
             leader_selection { fanout_sequence: [10, 3] }
-            pruning_strategy: PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY
+            robust_prune_on_the_fly {}
             prune_config { alpha: 1.08 }
           }
           use_graph_compression: true
@@ -109,7 +109,7 @@ pipnn_config {
   max_degree: 64
   num_passes: 2
   leader_selection { fanout_sequence: [10, 3] }
-  pruning_strategy: PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY
+  robust_prune_on_the_fly {}
   prune_config { alpha: 1.08 }
 }
 ```
@@ -127,13 +127,15 @@ pipnn_config {
     -   `prune_config.alpha`: Controls edge diversity in RobustPrune. `1.08` is
         a good starting point, and should be tuned for your dataset (typically
         `1.05`–`1.2`).
--   **Leaf edge pruning (`pruning_strategy`):**
-    -   `PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY` (recommended): Applies
-        RobustPrune on the fly whenever a node exceeds `max_degree`, followed by
-        a final RobustPrune pass.
-    -   `PRUNING_STRATEGY_HASH_PRUNE`: Uses SimHash (locality-sensitive hashing)
-        to partition directions around each node into angular buckets and
-        retains only the closest candidate per bucket in a bounded reservoir
+-   **Leaf edge pruning (`leaf_pruning`):**
+    -   `robust_prune_on_the_fly` (recommended): Buffers the candidate edges of
+        a chunk of leaves, then adds them to the graph and applies RobustPrune
+        whenever a node exceeds `max_degree`.
+        `robust_prune_on_the_fly.chunk_fraction` sets the chunk size (default
+        `0.05` of a pass); smaller chunks use less memory.
+    -   `hash_prune` (default when unset): Uses SimHash (locality-sensitive
+        hashing) to partition directions around each node into angular buckets
+        and retains only the closest candidate per bucket in a bounded reservoir
         during leaf processing, followed by a final RobustPrune pass. Configure
         `hash_prune.reservoir_size` (default `96`) to roughly `1.5 * max_degree`
         (larger reservoirs pass more candidates to final pruning at higher

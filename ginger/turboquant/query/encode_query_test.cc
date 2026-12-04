@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -30,7 +31,6 @@
 namespace ginger {
 namespace {
 
-using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
 
@@ -132,20 +132,25 @@ TEST_F(EncodeQueryTest, RejectsInconsistentByteSizes) {
 }
 
 TEST_F(EncodeQueryTest, AcceptsCodecDerivedSizes) {
-  EXPECT_THAT(internal::EncodeQuery(query_, absl::MakeSpan(q_bytes_), {}, kDim,
-                                    tq_.num_bytes_per_query(),
-                                    tq_.num_bytes_per_datapoint(), rotation_,
-                                    kTurboSliceDim),
-              IsOk());
-  EXPECT_THAT(internal::EncodeTurboSliceQuery(
-                  query_, absl::MakeSpan(ts_bytes_), kDim, kTurboSliceDim,
-                  tq_.num_bytes_per_turboslice_query(),
-                  tq_.turboslice_bytes_per_datapoint(), rotation_),
-              IsOk());
+  ASSERT_OK_AND_ASSIGN(
+      EncodeQueryResult full,
+      internal::EncodeQuery(
+          query_, absl::MakeSpan(q_bytes_), {}, kDim, tq_.num_bytes_per_query(),
+          tq_.num_bytes_per_datapoint(), rotation_, kTurboSliceDim));
+  EXPECT_EQ(full.query_byte_sum,
+            std::accumulate(q_bytes_.begin(), q_bytes_.end(), int32_t{0}));
+  ASSERT_OK_AND_ASSIGN(EncodeQueryResult ts,
+                       internal::EncodeTurboSliceQuery(
+                           query_, absl::MakeSpan(ts_bytes_), kDim,
+                           kTurboSliceDim, tq_.num_bytes_per_turboslice_query(),
+                           tq_.turboslice_bytes_per_datapoint(), rotation_));
+  EXPECT_EQ(ts.query_byte_sum,
+            std::accumulate(ts_bytes_.begin(), ts_bytes_.end(), int32_t{0}));
 }
 
 TEST_F(EncodeQueryTest, EncodeQuantizedDataPointAsQueryAcceptsUnalignedBuffer) {
-  for (size_t dim : {size_t{128}, size_t{70}}) {
+  for (size_t dim :
+       {size_t{128}, size_t{70}, size_t{31}, size_t{63}, size_t{127}}) {
     TurboQuantCodec codec(dim, kSeed);
     std::vector<uint8_t> point(codec.num_bytes_per_datapoint());
     for (size_t i = 0; i < point.size(); ++i) {
@@ -163,15 +168,63 @@ TEST_F(EncodeQueryTest, EncodeQuantizedDataPointAsQueryAcceptsUnalignedBuffer) {
     }
     absl::Span<int8_t> unaligned_span(unaligned_ptr, q_bytes);
 
-    ASSERT_THAT(
+    ASSERT_OK_AND_ASSIGN(
+        const int32_t expected_sum,
         codec.EncodeQuantizedDataPointAsQuery(point, absl::MakeSpan(expected),
-                                              /*has_3bit_prefix=*/false),
-        IsOk());
-    ASSERT_THAT(codec.EncodeQuantizedDataPointAsQuery(
-                    point, unaligned_span, /*has_3bit_prefix=*/false),
-                IsOk());
+                                              /*has_3bit_prefix=*/false));
+    ASSERT_OK_AND_ASSIGN(const int32_t unaligned_sum,
+                         codec.EncodeQuantizedDataPointAsQuery(
+                             point, unaligned_span, /*has_3bit_prefix=*/false));
     EXPECT_EQ(unaligned_span, absl::MakeConstSpan(expected)) << "dim=" << dim;
+    EXPECT_EQ(expected_sum,
+              std::accumulate(expected.begin(), expected.end(), int32_t{0}))
+        << "dim=" << dim;
+    EXPECT_EQ(unaligned_sum, expected_sum) << "dim=" << dim;
   }
+}
+
+TEST_F(EncodeQueryTest, EncodeQuantizedDataPointAsQueryRejectsInvalidSizes) {
+  constexpr size_t kTestDim = 70;
+  constexpr size_t kDatapointBytes = (kTestDim + 1) / 2;  // 35
+  std::vector<uint8_t> point(kDatapointBytes, 0);
+  std::vector<int8_t> padded_q(2 * 64, 0);
+
+  EXPECT_THAT(internal::EncodeQuantizedDataPointAsQuery(
+                  point, absl::MakeSpan(padded_q),
+                  /*num_bytes_per_datapoint=*/kDatapointBytes,
+                  /*num_bytes_per_query=*/padded_q.size(),
+                  /*dimensionality=*/kTestDim + 2, /*has_3bit_prefix=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("bytes per datapoint does not match")));
+
+  std::vector<int8_t> odd_q(2 * 64 + 1, 0);
+  EXPECT_THAT(
+      internal::EncodeQuantizedDataPointAsQuery(
+          point, absl::MakeSpan(odd_q), kDatapointBytes, odd_q.size(), kTestDim,
+          /*has_3bit_prefix=*/false),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("must be even")));
+
+  std::vector<int8_t> small_q(kDatapointBytes * 2 - 2, 0);
+  EXPECT_THAT(internal::EncodeQuantizedDataPointAsQuery(
+                  point, absl::MakeSpan(small_q), kDatapointBytes,
+                  small_q.size(), kTestDim, /*has_3bit_prefix=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("bytes per query is too small")));
+
+  std::vector<int8_t> unpadded_q(kDatapointBytes * 2, 0);
+  EXPECT_THAT(internal::EncodeQuantizedDataPointAsQuery(
+                  point, absl::MakeSpan(unpadded_q), kDatapointBytes,
+                  unpadded_q.size(), kTestDim, /*has_3bit_prefix=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("lacks SIMD tail padding")));
+
+  ASSERT_OK_AND_ASSIGN(
+      const int32_t empty_sum,
+      internal::EncodeQuantizedDataPointAsQuery(
+          /*quantized_point=*/{}, /*encoded_query=*/{},
+          /*num_bytes_per_datapoint=*/0, /*num_bytes_per_query=*/0,
+          /*dimensionality=*/0, /*has_3bit_prefix=*/false));
+  EXPECT_EQ(empty_sum, 0);
 }
 
 }  // namespace

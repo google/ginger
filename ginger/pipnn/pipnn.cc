@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -32,12 +33,13 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "ginger/graph/flat_graph.h"
 #include "ginger/internal/parallel_for_with_status.h"
+#include "ginger/internal/per_worker.h"
+#include "ginger/internal/validation.h"
 #include "ginger/pipnn/config.pb.h"
 #include "ginger/pipnn/hash_prune.h"
 #include "ginger/pipnn/pipnn_impl.h"
@@ -50,6 +52,7 @@
 #include "ginger/turboquant/pipnn/robust_prune.h"
 #include "ginger/types.h"
 #include "ginger/internal/scheduler_reference_stub.h"
+#include "hwy/contrib/sort/vqsort.h"
 #include "parlay/parallel.h"
 #include "parlay/primitives.h"
 #include "parlay/sequence.h"
@@ -93,13 +96,31 @@ void PruneAndSetNeighbors(GingerNodeId u, absl::Span<DistanceAndId> candidates,
   graph.SetNeighbors(u, absl::MakeSpan(survivors));
 }
 
+// Packs a directed edge such that sorting the packed values orders the edges
+// by (source, target).
+uint64_t PackEndpointsLexicographically(GingerNodeId source,
+                                        GingerNodeId target) {
+  return (static_cast<uint64_t>(source) << 32) | static_cast<uint32_t>(target);
+}
+
+GingerNodeId EdgeSource(uint64_t edge) {
+  return static_cast<GingerNodeId>(edge >> 32);
+}
+
+GingerNodeId EdgeTarget(uint64_t edge) {
+  return static_cast<GingerNodeId>(edge & 0xffffffff);
+}
+
+// Number of consecutive node ids whose buffered edges `Flush()` gathers and
+// applies as one task.
+constexpr size_t kFlushRangeSize = 4096;
+
 struct RobustPruneOnTheFly {
   RobustPruneOnTheFly(int32_t num_nodes, int32_t max_degree,
                       const TurboQuantDatasetSoA& points,
                       const TurboQuantCodec& quantizer,
                       RobustPruneConfig prune_config)
       : graph(num_nodes, max_degree),
-        node_mutexes(num_nodes),
         points(&points),
         scorer(&points, &quantizer),
         in_flight_prune_config(std::move(prune_config)),
@@ -112,48 +133,127 @@ struct RobustPruneOnTheFly {
     in_flight_prune_config.set_keep_pruned_neighbors(false);
   }
 
+  // Buffers the bidirected kNN edges of a leaf cluster. Thread-safe.
+  void RecordLeaf(absl::Span<const GingerNodeId> cluster,
+                  ProcessLeafWorkspace& workspace) {
+    if (cluster.size() <= 3) return;
+    ProcessLeafTop2(*scorer.quantizer, *points, cluster, workspace);
+    std::vector<uint64_t>& edges = buffered_edges.Get();
+    const auto& top2 = workspace.top2_results;
+    for (int32_t i = 0; i < static_cast<int32_t>(cluster.size()); ++i) {
+      for (const int32_t j : {top2[i].best_idx, top2[i].second_best_idx}) {
+        // Unpopulated top-2 slots (-1) add no edges.
+        if (j < 0) continue;
+        edges.push_back(PackEndpointsLexicographically(cluster[i], cluster[j]));
+        // Skip the reverse edge if `j` buffers it as one of its own edges.
+        if (top2[j].best_idx != i && top2[j].second_best_idx != i) {
+          edges.push_back(
+              PackEndpointsLexicographically(cluster[j], cluster[i]));
+        }
+      }
+    }
+  }
+
+  // Adds the buffered edges to the graph. The result does not depend on the
+  // order in which the edges were buffered. Must not run concurrently with
+  // `RecordLeaf()`.
+  void Flush();
+
   FlatGraph graph;
-  std::vector<absl::Mutex> node_mutexes;
   const TurboQuantDatasetSoA* points;
   TurboQuantBuildScorer scorer;
   RobustPruneConfig in_flight_prune_config;
   size_t on_the_fly_prune_degree;
+  // Edges buffered per worker since the last flush.
+  internal::PerWorker<std::vector<uint64_t>> buffered_edges;
+  // Per-worker scratch buffer of `Flush()` for the edges of one node id range.
+  internal::PerWorker<std::vector<uint64_t>> range_edges;
 };
 
-// We expect that the size of `new_targets` is small, 4 on average.
+// Adds the targets of `new_edges` to the neighbors of `u` and prunes them if
+// they exceed the max degree. `new_edges` must be sorted and have source `u`.
 void AddEdgesAndPruneIfNeeded(GingerNodeId u,
-                              absl::Span<const GingerNodeId> new_targets,
+                              absl::Span<const uint64_t> new_edges,
                               RobustPruneOnTheFly& ctx) {
-  absl::MutexLock lock(ctx.node_mutexes[u]);
   absl::Span<const GingerNodeId> current_neighbors = ctx.graph.Neighbors(u);
 
-  // Filter duplicates.
+  // Filter duplicates, which are adjacent in the sorted `new_edges`.
   absl::InlinedVector<GingerNodeId, 8> valid_new_targets;
-  valid_new_targets.reserve(new_targets.size());
-  for (GingerNodeId v : new_targets) {
-    if (v == u || absl::c_linear_search(current_neighbors, v) ||
-        absl::c_linear_search(valid_new_targets, v)) {
-      continue;
+  GingerNodeId previous = u;
+  for (const uint64_t edge : new_edges) {
+    const GingerNodeId v = EdgeTarget(edge);
+    if (v == u || v == previous) continue;
+    previous = v;
+    if (!absl::c_linear_search(current_neighbors, v)) {
+      valid_new_targets.push_back(v);
     }
-    valid_new_targets.push_back(v);
   }
   if (valid_new_targets.empty()) return;
 
   if (current_neighbors.size() + valid_new_targets.size() <=
       static_cast<size_t>(ctx.graph.MaxDegree())) {
     ctx.graph.AppendNeighbors(u, valid_new_targets);
-  } else {
-    absl::InlinedVector<DistanceAndId, 96> candidates;
-    candidates.reserve(current_neighbors.size() + valid_new_targets.size());
-    for (GingerNodeId v : current_neighbors) {
-      candidates.push_back({0.0f, v});
-    }
-    for (GingerNodeId v : valid_new_targets) {
-      candidates.push_back({0.0f, v});
-    }
-    PruneAndSetNeighbors(u, absl::MakeSpan(candidates), ctx.graph, *ctx.points,
-                         ctx.scorer, ctx.in_flight_prune_config,
-                         ctx.on_the_fly_prune_degree);
+    return;
+  }
+
+  absl::InlinedVector<DistanceAndId, 96> candidates;
+  candidates.reserve(current_neighbors.size() + valid_new_targets.size());
+  for (GingerNodeId v : current_neighbors) {
+    candidates.push_back({0.0f, v});
+  }
+  for (GingerNodeId v : valid_new_targets) {
+    candidates.push_back({0.0f, v});
+  }
+  PruneAndSetNeighbors(u, absl::MakeSpan(candidates), ctx.graph, *ctx.points,
+                       ctx.scorer, ctx.in_flight_prune_config,
+                       ctx.on_the_fly_prune_degree);
+}
+
+void RobustPruneOnTheFly::Flush() {
+  // Sorting each worker's edges in place avoids a second copy of all edges.
+  parlay::parallel_for(
+      0, buffered_edges.NumWorkers(),
+      [&](size_t w) {
+        std::vector<uint64_t>& edges = buffered_edges.Get(w);
+        hwy::VQSort(edges.data(), edges.size(), hwy::SortAscending());
+      },
+      /*granularity=*/1);
+
+  // Process the nodes in ranges of ids. The edges of a range are contiguous in
+  // each worker's sorted edges.
+  parlay::blocked_for(
+      0, graph.NumNodes(), kFlushRangeSize,
+      [&](size_t /*block_id*/, size_t start, size_t end) {
+        const uint64_t range_begin = static_cast<uint64_t>(start) << 32;
+        const uint64_t range_end = static_cast<uint64_t>(end) << 32;
+        std::vector<uint64_t>& edges = range_edges.Get();
+        edges.clear();
+        for (size_t w = 0; w < buffered_edges.NumWorkers(); ++w) {
+          const std::vector<uint64_t>& sorted = buffered_edges.Get(w);
+          const auto begin =
+              std::lower_bound(sorted.begin(), sorted.end(), range_begin);
+          const auto range_end_it =
+              std::lower_bound(begin, sorted.end(), range_end);
+          edges.insert(edges.end(), begin, range_end_it);
+        }
+        hwy::VQSort(edges.data(), edges.size(), hwy::SortAscending());
+
+        for (size_t begin = 0; begin < edges.size();) {
+          const GingerNodeId u = EdgeSource(edges[begin]);
+          size_t group_end = begin + 1;
+          while (group_end < edges.size() &&
+                 EdgeSource(edges[group_end]) == u) {
+            ++group_end;
+          }
+          AddEdgesAndPruneIfNeeded(
+              u, absl::MakeConstSpan(edges).subspan(begin, group_end - begin),
+              *this);
+          begin = group_end;
+        }
+      });
+
+  for (size_t w = 0; w < buffered_edges.NumWorkers(); ++w) {
+    buffered_edges.Get(w).clear();
   }
 }
 
@@ -171,74 +271,25 @@ void MergeLeafIntoHashPrune(const TurboQuantDatasetSoA& points,
   const size_t n = cluster.size();
   for (size_t i = 0; i < n; ++i) {
     const Top2Result& r = workspace.top2_results[i];
-    const std::array<DistanceAndId, 2> fwd_edges = {{
-        {r.best_score, cluster[r.best_idx]},
-        {r.second_best_score, cluster[r.second_best_idx]},
-    }};
-    hash_prune.MergeNeighbors(cluster[i], absl::MakeSpan(fwd_edges));
+    // Unpopulated top-2 slots (-1) add no edges.
+    std::array<DistanceAndId, 2> fwd_edges;
+    size_t num_fwd_edges = 0;
+    if (r.best_idx >= 0) {
+      fwd_edges[num_fwd_edges++] = {r.best_score, cluster[r.best_idx]};
+    }
+    if (r.second_best_idx >= 0) {
+      fwd_edges[num_fwd_edges++] = {r.second_best_score,
+                                    cluster[r.second_best_idx]};
+    }
+    if (num_fwd_edges == 0) continue;
+    const absl::Span<const DistanceAndId> fwd =
+        absl::MakeConstSpan(fwd_edges).first(num_fwd_edges);
+    hash_prune.MergeNeighbors(cluster[i], fwd);
 
-    const DistanceAndId rev_edge1 = {r.best_score, cluster[i]};
-    hash_prune.MergeNeighbors(cluster[r.best_idx],
-                              absl::MakeSpan(&rev_edge1, 1));
-
-    const DistanceAndId rev_edge2 = {r.second_best_score, cluster[i]};
-    hash_prune.MergeNeighbors(cluster[r.second_best_idx],
-                              absl::MakeSpan(&rev_edge2, 1));
-  }
-}
-
-// Bidirected kNN using ProcessLeafTop2. Edges are grouped by destination node
-// first via counting sort, then passed in batch to the consumer lambda.
-template <typename Consumer>
-void ForEachLeafEdgeGrouped(const TurboQuantDatasetSoA& points,
-                            const TurboQuantCodec& quantizer,
-                            absl::Span<const GingerNodeId> cluster,
-                            ProcessLeafWorkspace& workspace, Consumer consume) {
-  if (cluster.size() <= 3) return;
-  ProcessLeafTop2(quantizer, points, cluster, workspace);
-
-  const size_t n = cluster.size();
-  auto& offsets = workspace.leaf_edge_offsets;
-  auto& targets = workspace.leaf_edge_targets;
-
-  // Count total edges incident to each node i (2 forward + reverse edges).
-  offsets.assign(n + 1, 0);
-  for (size_t i = 0; i < n; ++i) {
-    const Top2Result& r = workspace.top2_results[i];
-    offsets[i] += 2;
-    offsets[r.best_idx] += 1;
-    offsets[r.second_best_idx] += 1;
-  }
-
-  // Exclusive prefix sum to compute start offsets for each node's edge range.
-  size_t total_edges = 0;
-  for (size_t i = 0; i < n; ++i) {
-    size_t deg = offsets[i];
-    offsets[i] = total_edges;
-    total_edges += deg;
-  }
-  offsets[n] = total_edges;
-
-  if (targets.size() < total_edges) {
-    targets.resize(total_edges);
-  }
-
-  // Scatter forward and reverse edges; afterwards offsets[i] is the end of
-  // node i's range.
-  for (size_t i = 0; i < n; ++i) {
-    const Top2Result& r = workspace.top2_results[i];
-    targets[offsets[i]++] = cluster[r.best_idx];
-    targets[offsets[i]++] = cluster[r.second_best_idx];
-    targets[offsets[r.best_idx]++] = cluster[i];
-    targets[offsets[r.second_best_idx]++] = cluster[i];
-  }
-
-  size_t start = 0;
-  for (size_t i = 0; i < n; ++i) {
-    size_t end = offsets[i];
-    absl::Span<const GingerNodeId> edge_targets(&targets[start], end - start);
-    consume(cluster[i], edge_targets);
-    start = end;
+    for (const DistanceAndId& edge : fwd) {
+      const DistanceAndId rev_edge = {edge.distance, cluster[i]};
+      hash_prune.MergeNeighbors(edge.id, absl::MakeSpan(&rev_edge, 1));
+    }
   }
 }
 
@@ -250,26 +301,13 @@ void ProcessLeaf(const TurboQuantDatasetSoA& points,
   if (hash_prune != nullptr) {
     MergeLeafIntoHashPrune(points, quantizer, cluster, workspace, *hash_prune);
   } else {
-    ForEachLeafEdgeGrouped(
-        points, quantizer, cluster, workspace,
-        [&](GingerNodeId u, absl::Span<const GingerNodeId> edges) {
-          AddEdgesAndPruneIfNeeded(u, edges, *on_the_fly_ctx);
-        });
+    on_the_fly_ctx->RecordLeaf(cluster, workspace);
   }
 }
 
-// TODO: Remove fallback once config.robust_prune_alpha is deleted.
-// We still have configs serialized that use this field.
-absl::StatusOr<RobustPruneConfig> GetRobustPruneConfig(
-    const PipnnConfig& config) {
-  ABSL_ASSIGN_OR_RETURN(const float alpha, GetRobustPruneAlpha(config));
-  RobustPruneConfig prune_config = config.prune_config();
-  prune_config.set_alpha(alpha);
-  return prune_config;
-}
-
-// Maximum number of source nodes whose reverse edges are merged per batch in
+// Fraction and cap of source nodes whose reverse edges are merged per batch in
 // `PruneWithReverseEdgeBackfill`.
+constexpr float kReverseBackfillChunkFraction = 0.05f;
 constexpr size_t kMaxReverseBackfillBatchSize = 1'000'000;
 
 // Per-worker scratch buffers for `PruneWithReverseEdgeBackfill`, aligned to a
@@ -375,7 +413,6 @@ void PruneWithReverseEdgeBackfill(FlatGraph& graph,
                                   const TurboQuantDatasetSoA& points,
                                   const TurboQuantBuildScorer& scorer,
                                   const RobustPruneConfig& prune_config,
-                                  float chunk_fraction,
                                   GetCandidatesFn get_candidates,
                                   ReleaseCandidatesFn release_candidates) {
   const size_t num_nodes = graph.NumNodes();
@@ -425,7 +462,7 @@ void PruneWithReverseEdgeBackfill(FlatGraph& graph,
   // to bound the memory used by the reverse edges.
   std::vector<int32_t> reverse_counts(num_nodes, 0);
   const size_t batch_size = std::max<size_t>(
-      1, std::min<size_t>(ChunkBudget(num_nodes, chunk_fraction),
+      1, std::min<size_t>(ChunkBudget(num_nodes, kReverseBackfillChunkFraction),
                           kMaxReverseBackfillBatchSize));
   for (size_t batch_start = 0; batch_start < num_nodes;
        batch_start += batch_size) {
@@ -478,7 +515,6 @@ FlatGraph ExtractEdgeListsAndConvertToFlatGraph(
                                        .quantizer = &quantizer};
     PruneWithReverseEdgeBackfill(
         graph, points, scorer, prune_config,
-        config.robust_prune_chunk_fraction(),
         [&](GingerNodeId u, PruneScratch& s) {
           const auto ids = hash_prune->ValidPointIds(u);
           const auto dists = hash_prune->ValidDistances(u);
@@ -520,11 +556,10 @@ FlatGraph ExtractEdgeListsAndConvertToFlatGraph(
 
 void FinalizeAndPruneGraph(FlatGraph& graph, const TurboQuantDatasetSoA& points,
                            const TurboQuantBuildScorer& scorer,
-                           const RobustPruneConfig& prune_config,
-                           float chunk_fraction) {
+                           const RobustPruneConfig& prune_config) {
   if (prune_config.reverse_rng_backfill()) {
     PruneWithReverseEdgeBackfill(
-        graph, points, scorer, prune_config, chunk_fraction,
+        graph, points, scorer, prune_config,
         [&](GingerNodeId u, PruneScratch& s) {
           const auto nbrs = graph.Neighbors(u);
           s.candidates.resize(nbrs.size());
@@ -560,40 +595,30 @@ void FinalizeAndPruneGraph(FlatGraph& graph, const TurboQuantDatasetSoA& points,
 absl::Status ValidatePipnnConfig(const PipnnConfig& config) {
   ABSL_RETURN_IF_ERROR(ValidatePipnnPartitioningConfig(config));
 
-  const auto& hash_prune_config = config.hash_prune();
-  if (hash_prune_config.reservoir_size() <= 0) {
-    return absl::InvalidArgumentError("reservoir_size must be positive.");
-  }
-  if (hash_prune_config.num_hash_bits() <= 0 ||
-      hash_prune_config.num_hash_bits() > 16) {
-    return absl::InvalidArgumentError("num_hash_bits must be in [1, 16].");
+  if (config.has_robust_prune_on_the_fly()) {
+    const float chunk_fraction =
+        config.robust_prune_on_the_fly().chunk_fraction();
+    if (!(chunk_fraction > 0.0f && chunk_fraction <= 1.0f)) {
+      return absl::InvalidArgumentError(
+          "robust_prune_on_the_fly.chunk_fraction must be in (0, 1].");
+    }
+  } else {
+    const auto& hash_prune_config = config.hash_prune();
+    if (hash_prune_config.reservoir_size() <= 0) {
+      return absl::InvalidArgumentError("reservoir_size must be positive.");
+    }
+    if (hash_prune_config.num_hash_bits() <= 0 ||
+        hash_prune_config.num_hash_bits() > 16) {
+      return absl::InvalidArgumentError("num_hash_bits must be in [1, 16].");
+    }
   }
   if (config.max_degree() <= 0) {
     return absl::InvalidArgumentError("max_degree must be positive.");
   }
-  ABSL_ASSIGN_OR_RETURN(const float alpha, GetRobustPruneAlpha(config));
-  if (alpha < 1.0f) {
-    return absl::InvalidArgumentError(
-        "robust_prune alpha must be at least 1.0.");
-  }
-  if (config.robust_prune_chunk_fraction() <= 0.0f ||
-      config.robust_prune_chunk_fraction() > 1.0f) {
-    return absl::InvalidArgumentError(
-        "robust_prune_chunk_fraction must be in (0, 1].");
-  }
-  return absl::OkStatus();
+  return internal::ValidateRobustPruneAlpha(config.prune_config().alpha());
 }
 
 }  // namespace
-
-absl::StatusOr<float> GetRobustPruneAlpha(const PipnnConfig& config) {
-  if (config.has_robust_prune_alpha() && config.prune_config().has_alpha()) {
-    return absl::InvalidArgumentError(
-        "Cannot specify both robust_prune_alpha and prune_config.alpha.");
-  }
-  return config.prune_config().has_alpha() ? config.prune_config().alpha()
-                                           : config.robust_prune_alpha();
-}
 
 absl::StatusOr<FlatGraph> BuildPipnnIndex(
     const TurboQuantDatasetSoA& points, const TurboQuantCodec& quantizer,
@@ -603,8 +628,7 @@ absl::StatusOr<FlatGraph> BuildPipnnIndex(
   ABSL_RETURN_IF_ERROR(ValidatePipnnConfig(config));
   ABSL_RETURN_IF_ERROR(CheckCancelled(is_cancelled));
 
-  ABSL_ASSIGN_OR_RETURN(const RobustPruneConfig prune_config,
-                        GetRobustPruneConfig(config));
+  const RobustPruneConfig& prune_config = config.prune_config();
 
   auto log_step = [&](absl::string_view label, absl::Time start) {
     if (config.print_stats()) {
@@ -623,10 +647,9 @@ absl::StatusOr<FlatGraph> BuildPipnnIndex(
                    << ", phased_build="
                    << (config.phased_build() ? "true" : "false")
                    << ", strategy="
-                   << (config.pruning_strategy() ==
-                               PipnnConfig::PRUNING_STRATEGY_HASH_PRUNE
-                           ? "HashPrune"
-                           : "RobustPruneOnTheFly")
+                   << (config.has_robust_prune_on_the_fly()
+                           ? "RobustPruneOnTheFly"
+                           : "HashPrune")
                    << ").";
   }
 
@@ -636,8 +659,7 @@ absl::StatusOr<FlatGraph> BuildPipnnIndex(
   std::optional<HashPrune> hash_prune;
   std::optional<RobustPruneOnTheFly> on_the_fly_ctx;
 
-  if (config.pruning_strategy() ==
-      PipnnConfig::PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY) {
+  if (config.has_robust_prune_on_the_fly()) {
     on_the_fly_ctx.emplace(points.num_datapoints(), config.max_degree(), points,
                            quantizer, prune_config);
   } else {
@@ -649,6 +671,11 @@ absl::StatusOr<FlatGraph> BuildPipnnIndex(
                        std::move(simhash_projections));
   }
 
+  // Only on-the-fly RobustPrune buffers edges, so HashPrune does not chunk.
+  const float leaf_chunk_fraction =
+      config.has_robust_prune_on_the_fly()
+          ? config.robust_prune_on_the_fly().chunk_fraction()
+          : 1.0f;
   for (int pass = 0; pass < config.num_passes(); ++pass) {
     const absl::Time pass_start = absl::Now();
     const absl::Time clustering_start = absl::Now();
@@ -662,7 +689,7 @@ absl::StatusOr<FlatGraph> BuildPipnnIndex(
       size_t total_leaf_points = 0;
       for (const auto& leaf : leaves) total_leaf_points += leaf.size();
       const size_t chunk_budget =
-          ChunkBudget(total_leaf_points, config.robust_prune_chunk_fraction());
+          ChunkBudget(total_leaf_points, leaf_chunk_fraction);
       for (size_t start = 0, end = 0; start < leaves.size(); start = end) {
         size_t pts = 0;
         do {
@@ -678,6 +705,9 @@ absl::StatusOr<FlatGraph> BuildPipnnIndex(
                           on_the_fly_ctx ? &*on_the_fly_ctx : nullptr);
               return absl::OkStatus();
             }));
+        if (on_the_fly_ctx.has_value()) {
+          on_the_fly_ctx->Flush();
+        }
       }
     } else {
       ABSL_RETURN_IF_ERROR(PartitionPointsIntoLeaves(
@@ -688,7 +718,14 @@ absl::StatusOr<FlatGraph> BuildPipnnIndex(
                         hash_prune ? &*hash_prune : nullptr,
                         on_the_fly_ctx ? &*on_the_fly_ctx : nullptr);
           },
-          /*on_chunk_done=*/[]() {}, is_cancelled));
+          {.chunk_fraction = leaf_chunk_fraction,
+           .on_chunk_done =
+               [&]() {
+                 if (on_the_fly_ctx.has_value()) {
+                   on_the_fly_ctx->Flush();
+                 }
+               },
+           .is_cancelled = is_cancelled}));
       log_step(absl::StrCat("PiPNN pass ", pass + 1, " clustering"),
                clustering_start);
     }
@@ -712,8 +749,7 @@ absl::StatusOr<FlatGraph> BuildPipnnIndex(
   } else {
     ABSL_CHECK(on_the_fly_ctx.has_value());
     FinalizeAndPruneGraph(on_the_fly_ctx->graph, *on_the_fly_ctx->points,
-                          on_the_fly_ctx->scorer, prune_config,
-                          config.robust_prune_chunk_fraction());
+                          on_the_fly_ctx->scorer, prune_config);
     log_step("PiPNN final robust pruning", start_final);
     log_step("PiPNN index build finished", total_start);
     return std::move(on_the_fly_ctx->graph);

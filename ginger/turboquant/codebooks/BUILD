@@ -26,6 +26,7 @@ cc_library(
         "codebooks_12bit.h",
         "codebooks_8bit.h",
         "piecewise_cubic.h",
+        "uniform_grid.h",
     ],
 )
 
@@ -34,12 +35,24 @@ cc_library(
     hdrs = ["centroid_tables.h"],
     deps = [
         ":codebooks",
+        "@abseil-cpp//absl/log:absl_log",
     ],
 )
 
 cc_test(
     name = "piecewise_cubic_test",
     srcs = ["piecewise_cubic_test.cc"],
+    deps = [
+        ":codebooks",
+        "//ginger/internal:gunit_support",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "uniform_grid_test",
+    srcs = ["uniform_grid_test.cc"],
     deps = [
         ":codebooks",
         "//ginger/internal:gunit_support",

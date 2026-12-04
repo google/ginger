@@ -33,6 +33,16 @@ message PipnnConfig {
     int32 num_hash_bits = 2 [default = 12];
   }
 
+  // Parameters of deterministic on-the-fly RobustPrune during leaf processing.
+  message RobustPruneOnTheFlyConfig {
+    // Fraction of a pass's leaf points (a point counts once per leaf it is in)
+    // processed per chunk. The candidate edges of a chunk are buffered and
+    // added to the graph when the chunk is done, so smaller chunks use less
+    // memory. 1.0 disables chunking and buffers all candidate edges of a pass.
+    // Must be in (0, 1].
+    float chunk_fraction = 1 [default = 0.05];
+  }
+
   // Parameters for sampling leaders in the recursive clustering.
   message LeaderSelectionConfig {
     // Fraction of points sampled as candidate leaders at each recursive
@@ -80,13 +90,8 @@ message PipnnConfig {
   // positive.
   int32 max_degree = 4 [default = 64];
 
-  // Deprecated: Use `prune_config.alpha` instead.
-  // Distance threshold (alpha) parameter used during RobustPrune to control
-  // edge selection diversity.
-  float robust_prune_alpha = 5 [default = 1.0, deprecated = true];
-
-  // Configuration for HashPrune edge filtering during leaf processing.
-  HashPruneConfig hash_prune = 6;
+  reserved 5, 11, 13;
+  reserved robust_prune_alpha, pruning_strategy, robust_prune_chunk_fraction;
 
   // Configuration for recursive leader selection and assignment routing.
   LeaderSelectionConfig leader_selection = 7;
@@ -104,34 +109,28 @@ message PipnnConfig {
   // distribution, leaf depth, degree distribution, reachability, etc.).
   bool print_stats = 10;
 
-  // How candidate edges are pruned during leaf processing.
-  enum PruningStrategy {
-    PRUNING_STRATEGY_UNSPECIFIED = 0;
-
-    // Uses the deterministic online HashPrune reservoir during leaf
-    // processing, followed by a final RobustPrune pass.
-    PRUNING_STRATEGY_HASH_PRUNE = 1;
-
-    // Stores candidate edges directly in FlatGraph and applies RobustPrune
-    // on the fly whenever a node exceeds max_degree during leaf processing.
-    // On-the-fly RobustPrune uses the same alpha as the final RobustPrune.
-    PRUNING_STRATEGY_ROBUST_PRUNE_ON_THE_FLY = 2;
-  }
-
-  // Strategy used to prune candidate edges during leaf processing.
-  PruningStrategy pruning_strategy = 11 [default = PRUNING_STRATEGY_HASH_PRUNE];
-
   // Configuration for robust pruning. If unset, defaults to alpha = 1.0.
   // Note: PiPNN uses `alpha`, `keep_pruned_neighbors`, and
   // `reverse_rng_backfill`; `desired_degree` and `nonpositive_distances` are
   // currently not honored by PiPNN.
   RobustPruneConfig prune_config = 12;
 
-  // Fraction of a pass's points processed per chunk before flushing buffered
-  // candidate edges during deterministic on-the-fly robust pruning. 1.0
-  // disables chunking. Must be in (0, 1]. If
-  // `prune_config.reverse_rng_backfill` is set, this is also the fraction of
-  // nodes whose reverse edges are merged per backfill batch (at most 1M nodes
-  // per batch).
-  float robust_prune_chunk_fraction = 13 [default = 1.0];
+  // Strategy and parameters for pruning candidate edges during leaf processing.
+  // If unset, defaults to `hash_prune` with its default parameters.
+  oneof leaf_pruning {
+    // Uses the deterministic online HashPrune reservoir during leaf processing,
+    // followed by a final RobustPrune pass.
+    // Faster during leaf processing because it avoids in-flight RobustPrune, at
+    // the cost of extra memory for the per-node reservoir and SimHash
+    // projections.
+    HashPruneConfig hash_prune = 6;
+
+    // Deterministically buffers candidate edges during leaf processing and
+    // merges them into the graph after each chunk of leaves, applying
+    // RobustPrune whenever a node exceeds max_degree. On-the-fly RobustPrune
+    // uses the same alpha as the final RobustPrune.
+    // Uses less peak memory (bounded by the graph plus chunked edge buffers),
+    // at the cost of chunk flush barriers during leaf processing.
+    RobustPruneOnTheFlyConfig robust_prune_on_the_fly = 14;
+  }
 }

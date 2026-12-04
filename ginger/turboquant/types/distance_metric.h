@@ -16,6 +16,8 @@
 #define GINGER_TURBOQUANT_TYPES_DISTANCE_METRIC_H_
 
 #include "absl/log/absl_log.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "ginger/searcher.pb.h"
 
 namespace ginger {
@@ -26,6 +28,25 @@ enum class TurboQuantDistanceMetric {
   kDotProductDistance,
   kSquaredL2Distance,
 };
+
+// Converts ginger searcher proto DistanceMetric to TurboQuantDistanceMetric,
+// returning InvalidArgumentError for unsupported metrics.
+inline absl::StatusOr<TurboQuantDistanceMetric> TryToTurboQuantDistanceMetric(
+    ::ginger::DistanceMetric metric) {
+  switch (metric) {
+    case ::ginger::DOT_PRODUCT:
+      return TurboQuantDistanceMetric::kDotProductDistance;
+    case ::ginger::SQUARED_L2:
+      return TurboQuantDistanceMetric::kSquaredL2Distance;
+    default:
+      return absl::InvalidArgumentError("Unsupported distance metric.");
+  }
+}
+
+// Validates that `metric` is DOT_PRODUCT or SQUARED_L2.
+inline absl::Status ValidateDistanceMetric(::ginger::DistanceMetric metric) {
+  return TryToTurboQuantDistanceMetric(metric).status();
+}
 
 // Converts ginger searcher proto DistanceMetric to TurboQuantDistanceMetric.
 // Fails with FATAL log if metric is not DOT_PRODUCT or SQUARED_L2.

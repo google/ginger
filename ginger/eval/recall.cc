@@ -26,6 +26,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/random/random.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
@@ -34,13 +35,11 @@
 #include "parlay/parallel.h"
 
 namespace ginger {
+namespace {
 
-absl::StatusOr<std::unique_ptr<GraphRecallEstimator>>
-GraphRecallEstimator::Create(
-    GingerNodeId num_nodes, GingerNodeId num_neighbors,
-    GingerNodeId num_recall_samples,
-    std::function<void(GingerNodeId, absl::Span<DistanceAndId>)>
-        compute_distances) {
+absl::Status ValidateCreateArgs(GingerNodeId num_nodes,
+                                GingerNodeId num_neighbors,
+                                GingerNodeId num_recall_samples) {
   if (num_nodes <= 0) {
     return absl::InvalidArgumentError("num_nodes must be positive");
   }
@@ -55,6 +54,31 @@ GraphRecallEstimator::Create(
     return absl::InvalidArgumentError(
         "num_recall_samples must be between 1 and num_nodes");
   }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateNeighborIds(GingerNodeId node_id, GingerNodeId num_nodes,
+                                 absl::Span<const DistanceAndId> neighbors) {
+  for (const auto& [_, neighbor_id] : neighbors) {
+    if (neighbor_id < 0 || neighbor_id >= num_nodes) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid neighbor id ", neighbor_id, " found for node ",
+                       node_id, " with num_nodes_ = ", num_nodes));
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::StatusOr<std::unique_ptr<GraphRecallEstimator>>
+GraphRecallEstimator::Create(
+    GingerNodeId num_nodes, GingerNodeId num_neighbors,
+    GingerNodeId num_recall_samples,
+    std::function<void(GingerNodeId, absl::Span<DistanceAndId>)>
+        compute_distances) {
+  ABSL_RETURN_IF_ERROR(
+      ValidateCreateArgs(num_nodes, num_neighbors, num_recall_samples));
 
   absl::flat_hash_map<GingerNodeId, KthNeighborStats> node_stats;
   absl::BitGen gen;
@@ -136,14 +160,7 @@ absl::Status GraphRecallEstimator::ReportNeighborsFound(
   if (!InRecallSet(node_id)) {
     return absl::OkStatus();
   }
-
-  for (const auto& [_, neighbor_id] : neighbors) {
-    if (neighbor_id < 0 || neighbor_id >= num_nodes_) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Invalid neighbor id ", neighbor_id, " found for node ",
-                       node_id, " with num_nodes_ = ", num_nodes_));
-    }
-  }
+  ABSL_RETURN_IF_ERROR(ValidateNeighborIds(node_id, num_nodes_, neighbors));
 
   compute_distances_(node_id, neighbors);
 

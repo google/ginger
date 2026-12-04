@@ -20,6 +20,7 @@
 
 #include "gmock/gmock.h"
 #include "ginger/internal/gunit_support.h"
+#include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/time/time.h"
@@ -97,7 +98,9 @@ namespace ginger {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::Contains;
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 TEST(BuildVamanaIndexTest, ProgressCallbackWorks) {
   VamanaConfig config;
@@ -207,6 +210,62 @@ TEST(BuildVamanaIndexTest, RejectsNonPositiveNumPoints) {
   EXPECT_THAT(BuildVamanaIndex(/*num_points=*/-1, config, compute_distances),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("num_points must be positive")));
+}
+
+TEST(BuildVamanaIndexTest, EmptyIsCancelledMeansNeverCancelled) {
+  VamanaConfig config;
+  config.set_max_degree(4);
+  config.set_seed(12345);
+  auto* pass = config.add_passes();
+  pass->set_max_beam_width(8);
+  pass->mutable_prune_config()->set_alpha(1.2f);
+
+  auto compute_distances = [](GingerNodeId query_id,
+                              absl::Span<DistanceAndId> candidates) {
+    for (auto& candidate : candidates) {
+      candidate.distance = std::abs(static_cast<float>(query_id) -
+                                    static_cast<float>(candidate.id));
+    }
+  };
+
+  constexpr GingerNodeId kNumPoints = 50;
+  ASSERT_OK_AND_ASSIGN(FlatGraph graph,
+                       BuildVamanaIndex(kNumPoints, config, compute_distances,
+                                        /*progress_callback=*/nullptr,
+                                        /*is_cancelled=*/nullptr));
+  EXPECT_EQ(graph.NumNodes(), kNumPoints);
+}
+
+TEST(BuildVamanaIndexTest, NoDuplicateNeighborsOrSelfLoops) {
+  // With few points and a large max degree, the candidate lists in the second
+  // pass stay below max_degree, so they are not deduplicated by RobustPrune.
+  VamanaConfig config;
+  config.set_max_degree(32);
+  config.set_seed(12345);
+  auto* pass1 = config.add_passes();
+  pass1->set_max_beam_width(16);
+  pass1->mutable_prune_config()->set_alpha(1.2f);
+  config.add_passes();
+
+  auto compute_distances = [](GingerNodeId query_id,
+                              absl::Span<DistanceAndId> candidates) {
+    for (auto& candidate : candidates) {
+      candidate.distance = std::abs(static_cast<float>(query_id) -
+                                    static_cast<float>(candidate.id));
+    }
+  };
+
+  constexpr GingerNodeId kNumPoints = 10;
+  ASSERT_OK_AND_ASSIGN(FlatGraph index,
+                       BuildVamanaIndex(kNumPoints, config, compute_distances));
+  for (GingerNodeId u = 0; u < kNumPoints; ++u) {
+    std::vector<GingerNodeId> neighbors(index.Neighbors(u).begin(),
+                                        index.Neighbors(u).end());
+    EXPECT_THAT(neighbors, Not(Contains(u))) << "node " << u;
+    absl::c_sort(neighbors);
+    EXPECT_EQ(absl::c_adjacent_find(neighbors), neighbors.end())
+        << "node " << u;
+  }
 }
 }  // namespace
 }  // namespace ginger

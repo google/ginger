@@ -106,8 +106,7 @@ class TurboQuantQuery {
   // Sets the common metadata fields. Called by all Create*/Reset* methods
   // after encoding the query data.
   void SetMetadata(TurboQuantDistanceMetric metric, float norm_scaling_factor,
-                   float unquantized_squared_norm,
-                   int32_t query_byte_sum = kQueryByteSumNotSet);
+                   float unquantized_squared_norm, int32_t query_byte_sum);
   absl::Status Reset4BitFromQuantizedDataPoint(
       const TurboQuantCodec& turboquant,
       const TurboQuantBasePointView& datapoint);

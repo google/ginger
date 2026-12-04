@@ -147,7 +147,6 @@ class ReorderingUtilsTest : public ::testing::Test {
     EXPECT_FLOAT_EQ(a.unquantized_squared_norm, b.unquantized_squared_norm);
     EXPECT_FLOAT_EQ(a.norm_scaling_factor_turboslice,
                     b.norm_scaling_factor_turboslice);
-    EXPECT_EQ(a.query_byte_sum, b.query_byte_sum);
     EXPECT_EQ(a.has_3bit_prefix, b.has_3bit_prefix);
     EXPECT_EQ(a.extra_bits_per_dim, b.extra_bits_per_dim);
   }
@@ -652,7 +651,6 @@ TEST_F(ReorderingUtilsTest, ReorderThreeBitPrefixQuantizedDataset) {
             TurboQuantDatasetOptions{
                 .pad_to_cache_line_size = false,
                 .quantization_bits = quantization_bits,
-                .store_query_byte_sums = false,
                 .normalized_datapoints = false,
                 .scaling_storage_mode = ScalingStorageMode::kIn3BitPrefix}));
     for (GingerNodeId i = 0; i < kNumPoints; ++i) {

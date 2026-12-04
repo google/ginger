@@ -172,10 +172,10 @@ void ProcessLeafTop2Impl(const TurboQuantDatasetSoA& points,
   VEC_GROUP_DEFINE(di32, min2_idx);
 
   // Step 3: Outer loop — process kMq queries per iteration using RunQueryLoop.
-  // Lower-triangle: only visit panels whose base >= query_start.
+  // Upper-triangle: only visit panels whose base >= query_start.
   RunQueryLoop<kQueriesPerBatch>(
       num_points, is_l2, num_panels, tiles, workspace->norms.data(),
-      is_l2 ? workspace->sqr_norms.data() : nullptr, /*lower_triangle=*/true,
+      is_l2 ? workspace->sqr_norms.data() : nullptr, /*upper_triangle=*/true,
       panel_ptr,
       // init_batch: decode kMq queries into reuse buffers and reset top-2
       // state.

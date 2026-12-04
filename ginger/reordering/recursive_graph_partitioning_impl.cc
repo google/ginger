@@ -34,6 +34,8 @@
 #include "parlay/sequence.h"
 #include "parlay/slice.h"
 #include "parlay/thread_specific.h"
+#include "oneapi/tbb/global_control.h"
+#include "oneapi/tbb/task_arena.h"
 #include "kaminpar.h"
 
 namespace ginger {
@@ -49,10 +51,12 @@ void RunBaseCase(const GingerNodeId base_id, const rgp::CSRGraph& graph,
 std::vector<rgp::PartitionId> Partition(
     const RecursiveGraphPartitioningReorderingConfig& config,
     rgp::CSRGraph& graph, const size_t num_subgraphs, const int parallelism) {
+  ABSL_CHECK_GE(parallelism, 1);
   if (graph.NumNodes() == 0) {
     return {};
   }
 
+  std::vector<rgp::PartitionId> partition(graph.NumNodes());
   namespace terapart = kaminpar::shm;
   using TeraPart = kaminpar::KaMinPar;
 
@@ -61,11 +65,16 @@ std::vector<rgp::PartitionId> Partition(
   instance.context().refinement.lp.num_iterations = 1;
   instance.set_output_level(kaminpar::OutputLevel::QUIET);
 
-  instance.borrow_and_mutate_graph(graph.Offsets(), graph.Targets());
-
-  std::vector<rgp::PartitionId> partition(graph.NumNodes());
-  instance.compute_partition(num_subgraphs, config.imbalance_parameter(),
-                             partition);
+  // Run KaMinPar inside an explicit task_arena sized to `parallelism` so that
+  // TBB does not attach the calling thread to an implicit arena sized to the
+  // host's full hardware concurrency. Constructing `instance` first ensures its
+  // internal `tbb::global_control` outlives the arena.
+  tbb::task_arena arena(parallelism);
+  arena.execute([&] {
+    instance.borrow_and_mutate_graph(graph.Offsets(), graph.Targets());
+    instance.compute_partition(num_subgraphs, config.imbalance_parameter(),
+                               partition);
+  });
 
   return partition;
 }
@@ -248,11 +257,12 @@ void ComputeReorderingRecursive(
 
   // We compute the parallelism by giving each subproblem the same amount of
   // tasks on this recursion level and multiply it by some factor to account for
-  // load imbalances.
-  constexpr float load_balancing_factor = 4.0f;
-  const size_t parallelism = std::max<size_t>(
-      1, (parlay::num_workers() / num_subproblems_at_cur_depth) *
-             load_balancing_factor);
+  // load imbalances, capped at the total number of Parlay workers.
+  const size_t max_parallelism = std::max<size_t>(1, parlay::num_workers());
+  constexpr size_t load_balancing_factor = 4;
+  const size_t parallelism = std::clamp<size_t>(
+      (max_parallelism / num_subproblems_at_cur_depth) * load_balancing_factor,
+      1, max_parallelism);
 
   const size_t branching_factor = depth == 0
                                       ? config.top_level_branching_factor()
@@ -355,6 +365,12 @@ std::vector<GingerNodeId> ComputeReordering(
   ABSL_CHECK_GE(config.imbalance_parameter(), 0.0);
   ABSL_CHECK_LE(config.imbalance_parameter(), 1.0);
   ginger::internal::ParallelSchedulerReference scheduler;
+  // Cap TBB's total active worker threads across concurrent recursive
+  // partitioning subproblems (and across KaMinPar's short-lived internal
+  // `tbb::global_control` scopes) to Parlay's worker count.
+  const size_t max_parallelism = std::max<size_t>(1, parlay::num_workers());
+  tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism,
+                                   max_parallelism);
 
   std::vector<GingerNodeId> reordering(graph.NumNodes());
   ComputeReorderingRecursive(config, absl::MakeSpan(reordering),

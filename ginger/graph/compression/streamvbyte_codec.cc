@@ -19,10 +19,12 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "ginger/types.h"
 
@@ -279,6 +281,51 @@ void StreamVByteDecoder::DecodeGaps(absl::Span<const uint8_t> compressed_data,
                                     absl::Span<GingerNodeId> output_buffer) {
   return HWY_DYNAMIC_DISPATCH(DecodeStreamVByte)(
       kLengthTable, kShuffleTable, compressed_data, output_buffer);
+}
+
+absl::Status StreamVByteDecoder::ValidateGaps(
+    absl::Span<const uint8_t> compressed_data, size_t count,
+    GingerNodeId max_node_id) {
+  if (count == 0) {
+    return absl::OkStatus();
+  }
+  if (max_node_id <= 0) {
+    return absl::DataLossError(absl::StrCat(
+        "StreamVByte neighbor ID out of range [0, ", max_node_id, ")."));
+  }
+  const size_t num_control_bytes = (count - 1) / 4 + 1;
+  if (compressed_data.size() < num_control_bytes) {
+    return absl::DataLossError(
+        "Truncated StreamVByte stream: missing control bytes.");
+  }
+  const uint8_t* const controls = compressed_data.data();
+  const uint8_t* data_ptr = controls + num_control_bytes;
+  const uint8_t* const data_end =
+      compressed_data.data() + compressed_data.size();
+
+  uint64_t running_id = 0;
+  const uint64_t max_id = static_cast<uint64_t>(max_node_id);
+  for (size_t g = 0; g < num_control_bytes; ++g) {
+    const uint8_t control = controls[g];
+    const size_t group_count = std::min<size_t>(4, count - g * 4);
+    for (size_t j = 0; j < group_count; ++j) {
+      const size_t width = static_cast<size_t>(((control >> (2 * j)) & 3) + 1);
+      if (static_cast<size_t>(data_end - data_ptr) < width) {
+        return absl::DataLossError(
+            "Truncated StreamVByte stream: missing payload bytes.");
+      }
+      uint32_t gap = 0;
+      std::memcpy(&gap, data_ptr, width);
+      data_ptr += width;
+      running_id += gap;
+      if (running_id >= max_id) {
+        return absl::DataLossError(absl::StrCat(
+            "StreamVByte neighbor ID ", running_id, " out of range [0, ",
+            max_node_id, ")."));
+      }
+    }
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace ginger

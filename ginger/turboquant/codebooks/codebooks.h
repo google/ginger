@@ -32,8 +32,6 @@
 #include <cmath>
 #include <cstdint>
 
-#include "ginger/turboquant/codebooks/codebooks_10bit.h"
-#include "ginger/turboquant/codebooks/codebooks_12bit.h"
 #include "ginger/turboquant/codebooks/codebooks_8bit.h"
 #include "ginger/turboquant/codebooks/piecewise_cubic.h"
 

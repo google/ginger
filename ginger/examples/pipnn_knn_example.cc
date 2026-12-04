@@ -23,7 +23,6 @@
 #include <cmath>
 #include <iostream>
 #include <random>
-#include <utility>
 #include <vector>
 
 #include "absl/flags/parse.h"
@@ -32,6 +31,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/types/span.h"
+#include "ginger/config_recommender.h"
 #include "ginger/dataset.h"
 #include "ginger/pipnn/config.pb.h"
 #include "ginger/pipnn/pipnn_knn.h"
@@ -39,7 +39,6 @@
 #include "ginger/turboquant/layout/dataset_soa.h"
 #include "ginger/turboquant/types/distance_metric.h"
 #include "ginger/types.h"
-#include "google/protobuf/text_format.h"
 
 namespace ginger {
 namespace {
@@ -68,7 +67,7 @@ absl::Status Main() {
   constexpr int kNumPoints = 100'000;
   constexpr int kDimensionality = 128;
   constexpr int kNumNeighbors = 10;
-  constexpr int kOverretrieveFactor = 2;
+  constexpr int kOverretrieveFactor = kDefaultPipnnKnnOverretrieveFactor;
 
   // 1. Generate a random L2-normalized float dataset.
   std::cout << "Generating dataset with " << kNumPoints
@@ -89,9 +88,10 @@ absl::Status Main() {
 
   // 3. Configure PiPNN recursive partitioning and build the k-NN graph.
   //
-  // Only `fanout_sequence` must be set ([10, 3] is a good default); all other
-  // fields keep their defaults from pipnn/config.proto. Knobs that trade
-  // running time for recall (higher values boost recall but run slower):
+  // Only `fanout_sequence` must be set (`kDefaultPipnnFanoutSequence`, which
+  // is [10, 3], is a good default); all other fields keep their defaults from
+  // pipnn/config.proto. Knobs that trade running time for recall (higher
+  // values boost recall but run slower):
   // - `num_passes` (default 1): number of independent partitioning passes;
   //   running time grows roughly linearly with it.
   // - `fanout_sequence`: number of nearest leaders each point is assigned to
@@ -102,23 +102,24 @@ absl::Status Main() {
   //   multiple of `k`, that are reranked with exact float distances. Also
   //   increases memory usage.
   PipnnConfig pipnn_config;
-  ABSL_QCHECK(google::protobuf::TextFormat::ParseFromString(
-      R"pb(
-        leader_selection { fanout_sequence: [ 10, 3 ] }
-      )pb",
-      &pipnn_config));
+  for (const int fanout : kDefaultPipnnFanoutSequence) {
+    pipnn_config.mutable_leader_selection()->add_fanout_sequence(fanout);
+  }
 
   std::vector<std::vector<DistanceAndId>> knn_graph(kNumPoints);
   std::cout << "Building PiPNN directed k-NN graph (k=" << kNumNeighbors
             << ", overretrieve_factor=" << kOverretrieveFactor << ")..."
             << std::endl;
+  // Pass a callback invoked per node so callers can store, filter, or stream
+  // the k-NN output however they want.
   ABSL_RETURN_IF_ERROR(BuildPipnnKnnGraph(
       quantized_points, quantizer, pipnn_config, kNumNeighbors,
       kOverretrieveFactor,
-      [&knn_graph](GingerNodeId u, std::vector<DistanceAndId> neighbors) {
-        knn_graph[u] = std::move(neighbors);
+      [&knn_graph](GingerNodeId u, absl::Span<const DistanceAndId> neighbors) {
+        knn_graph[u].assign(neighbors.begin(), neighbors.end());
+        return absl::OkStatus();
       },
-      &float_dataset));
+      PipnnKnnOptions{.float_dataset = &float_dataset}));
 
   // 4. Print the top-k nearest neighbors of node 0.
   std::cout << "Top " << knn_graph[0].size()

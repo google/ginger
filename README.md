@@ -53,7 +53,7 @@ for (int i = 0; i < num_points; ++i) dataset->Set<float>(i, vectors[i]);
 ABSL_ASSIGN_OR_RETURN(
     ginger::GingerSearcherConfig config,
     ginger::RecommendGingerConfig(dim, ginger::SQUARED_L2,
-                                  /*robust_prune_alpha=*/1.08f));
+                                  ginger::kDefaultRobustPruneAlpha));
 ABSL_ASSIGN_OR_RETURN(
     std::unique_ptr<ginger::GingerSearcher> searcher,
     ginger::GingerSearcherBuilder(config).AddDataset(dataset).Build());
@@ -223,6 +223,44 @@ time, see the [serialization guide](ginger/docs/serialization.md).
     custom distance callback.
 -   [`pipnn_knn_example`](ginger/examples/pipnn_knn_example.cc): Builds an approximate k-NN graph with PiPNN, without a
     search index.
+
+## Python
+
+The `ginger` package wraps the searcher and the kNN graph construction for
+numpy arrays. It is built from source, so it needs the
+[prerequisites](#prerequisites) of the CMake build, and it currently supports
+Linux.
+
+```bash
+pip install .
+```
+
+```python
+import numpy as np
+import ginger
+
+data = np.random.default_rng(0).standard_normal((10_000, 64), np.float32)
+
+# Build a searcher with the recommended configuration and query it.
+searcher = ginger.build(data, ginger.SQUARED_L2)
+ids, distances = searcher.search(data[:5], k=10, beam_size=64)
+
+searcher.save("/tmp/index.ginger")
+searcher = ginger.load("/tmp/index.ginger")
+
+# The 15 nearest neighbors of every point, without building a searcher.
+ids, distances = ginger.build_knn_graph(data, ginger.SQUARED_L2, k=15)
+```
+
+Arrays must be C-contiguous `float32` arrays; they are passed to Ginger as they
+are and never converted. `help(ginger)` documents every function.
+
+-   **Threads.** Builds and batched searches run on Ginger's worker threads,
+    one per CPU by default. Set the environment variable `PARLAY_NUM_THREADS`
+    to limit their number. The calls release the GIL.
+-   **Processes.** Ginger's worker threads do not survive `fork()`. Do not use
+    the package in a process forked from one that has already used it; start
+    worker processes with the `spawn` or `forkserver` method instead.
 
 ## Features
 

@@ -29,7 +29,6 @@ cc_library(
         "//ginger/turboquant/layout:norm_storage",
         "//ginger/turboquant/scoring:simd_helpers",
         "@abseil-cpp//absl/log:absl_check",
-        "@abseil-cpp//absl/log:absl_log",
         "@abseil-cpp//absl/types:span",
         "@highway//:hwy",
     ],

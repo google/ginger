@@ -31,6 +31,55 @@ cc_library(
 )
 
 cc_library(
+    name = "validation",
+    srcs = ["validation.cc"],
+    hdrs = ["validation.h"],
+    deps = [
+        "//ginger:types",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "validation_test",
+    srcs = ["validation_test.cc"],
+    deps = [
+        ":validation",
+        "//ginger/internal:gunit_support",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "per_worker",
+    hdrs = ["per_worker.h"],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/log:absl_check",
+        "@parlaylib//:parallel",
+    ],
+)
+
+cc_test(
+    name = "per_worker_test",
+    srcs = ["per_worker_test.cc"],
+    deps = [
+        ":per_worker",
+        "//ginger/internal:gunit_support",
+        "//ginger/internal:scheduler_reference_stub",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@googletest//:gtest_main",
+        "@parlaylib//:parallel",
+    ],
+)
+
+cc_library(
     name = "searcher_access",
     hdrs = ["searcher_access.h"],
     deps = [

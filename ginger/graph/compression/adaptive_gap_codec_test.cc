@@ -24,6 +24,7 @@
 
 #include "gmock/gmock.h"
 #include "ginger/internal/gunit_support.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -410,6 +411,70 @@ HWY_NOINLINE void AdaptiveWireExamples() {
   EXPECT_EQ(long_decoded[127], 128);
   EXPECT_EQ(long_decoded[128], 268435584);
 }
+
+void AdaptiveValidateGaps() {
+  // Empty count is always valid, even with empty input.
+  EXPECT_OK(AdaptiveGapDecoder::ValidateGaps({}, 0, 0));
+
+  // Valid round-trip without slop bytes (anchors, sparse controls, partial
+  // groups, and multi-chunk >64 values).
+  const std::vector<std::vector<GingerNodeId>> valid_cases = {
+      {0},
+      {5, 1, 2},
+      {(1 << 29), 1, 1, 1, 1},
+      std::vector<GingerNodeId>(131, 3),
+  };
+  for (const auto& gaps : valid_cases) {
+    ASSERT_OK_AND_ASSIGN(const size_t size,
+                         AdaptiveGapEncoder::EncodedSize(gaps));
+    std::vector<uint8_t> encoded(size);  // Intentionally no slop bytes.
+    ASSERT_THAT(AdaptiveGapEncoder::Encode(gaps, absl::MakeSpan(encoded)),
+                IsOkAndHolds(size));
+    GingerNodeId sum = 0;
+    for (const GingerNodeId g : gaps) sum += g;
+    EXPECT_OK(AdaptiveGapDecoder::ValidateGaps(encoded, gaps.size(), sum + 1));
+    EXPECT_THAT(AdaptiveGapDecoder::ValidateGaps(encoded, gaps.size(), sum),
+                ::absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+  }
+
+  // SIZE_MAX count must not overflow num_groups.
+  EXPECT_THAT(AdaptiveGapDecoder::ValidateGaps(
+                  std::vector<uint8_t>{0x00},
+                  std::numeric_limits<size_t>::max(), 10),
+              ::absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+
+  // Non-canonical sparse control mask (1 group, bit 1 set).
+  EXPECT_THAT(AdaptiveGapDecoder::ValidateGaps(
+                  std::vector<uint8_t>{0x01, 0x02, 0x00, 0x00, 0x00}, 1, 10),
+              ::absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+
+  // uint32_t prefix-sum wrap-around: Book 0, control 0x0f (two 32-bit gaps:
+  // 1 and 0xffffffff -> sum wraps to 0 < 1).
+  const std::vector<uint8_t> wrap = {
+      0x00,        // tag: book 0, uncompressed controls, no anchor
+      0x0f,        // lane 0: 4 bytes, lane 1: 4 bytes
+      0x01, 0x00, 0x00, 0x00,  // gap 0 = 1
+      0xff, 0xff, 0xff, 0xff,  // gap 1 = 0xffffffff (wraps uint32_t to 0)
+  };
+  EXPECT_THAT(AdaptiveGapDecoder::ValidateGaps(wrap, 2, 100),
+              ::absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+
+  // Truncated anchor varint (tag has anchor bit 0x20, varint continuation 0x80
+  // with no terminating byte).
+  EXPECT_THAT(AdaptiveGapDecoder::ValidateGaps(
+                  std::vector<uint8_t>{0x20, 0x80}, 2, 100),
+              ::absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+
+  // Anchor-only stream (count == 1 with anchor bit set leaves no group values).
+  EXPECT_THAT(AdaptiveGapDecoder::ValidateGaps(
+                  std::vector<uint8_t>{0x20, 0x05}, 1, 100),
+              ::absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+
+  // Sparse controls with remaining > 64 (tag has compressed-controls bit 0x01).
+  EXPECT_THAT(AdaptiveGapDecoder::ValidateGaps(
+                  std::vector<uint8_t>{0x01, 0x00, 0x00}, 65, 1000),
+              ::absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+}
 }  // namespace
 }  // namespace HWY_NAMESPACE
 }  // namespace hwy
@@ -422,6 +487,7 @@ HWY_EXPORT_AND_TEST_P(AdaptiveGapCodecTest, AdaptiveWireExamples);
 HWY_EXPORT_AND_TEST_P(AdaptiveGapCodecTest, AdaptiveAllControls);
 HWY_EXPORT_AND_TEST_P(AdaptiveGapCodecTest, AdaptiveMediumGapBoundaries);
 HWY_EXPORT_AND_TEST_P(AdaptiveGapCodecTest, AdaptiveWideFirstId);
+HWY_EXPORT_AND_TEST_P(AdaptiveGapCodecTest, AdaptiveValidateGaps);
 HWY_AFTER_TEST();
 }  // namespace hwy
 HWY_TEST_MAIN();

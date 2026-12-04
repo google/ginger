@@ -52,7 +52,7 @@
 namespace ginger::pipnn_internal {
 namespace {
 absl::Status CheckCancelled(const std::function<bool()>& is_cancelled) {
-  if (is_cancelled()) {
+  if (is_cancelled != nullptr && is_cancelled()) {
     return absl::CancelledError();
   }
   return absl::OkStatus();
@@ -124,8 +124,13 @@ struct LeafStats {
 };
 
 struct LeaderAssignment {
+  // `assignment[j * fanout + k]` is the k-th nearest leader of point j. Leaders
+  // at +Inf or NaN distance are skipped, and slots left without a leader hold
+  // `num_leaders`, which GroupByLeaders drops.
   parlay::sequence<int16_t> assignment;
   int num_leaders = 0;
+  // The configured fanout, capped at `num_leaders`.
+  int fanout = 0;
 };
 
 // Merges undersized clusters (< `min_leaf_size`) into larger clusters without
@@ -213,7 +218,9 @@ LeaderAssignment NearestLeaders(
       PreTransposedTurboQuantDataset::Build(points, absl::MakeSpan(leaders),
                                             quantizer);
 
-  parlay::sequence<int16_t> assignment(cluster.size() * fanout);
+  // Slots without a leader keep the default `num_leaders`.
+  parlay::sequence<int16_t> assignment(cluster.size() * fanout,
+                                       static_cast<int16_t>(num_leaders));
   const int block_size = (depth == 0) ? 1024 : 2048;
   const absl::Time start_assignment = absl::Now();
   parlay::blocked_for(
@@ -221,11 +228,16 @@ LeaderAssignment NearestLeaders(
       [&](size_t /*block_id*/, size_t start, size_t end) {
         IndexSubset query_subset = IndexSubset::Gathered(
             absl::MakeSpan(cluster).subspan(start, end - start));
+        // Leaders at +Inf or NaN distance (e.g., after overflow) are skipped,
+        // which leaves trailing top-k slots unpopulated (index -1, or db_idx
+        // UINT32_MAX for ManyToManyTurboQuantTopK).
         auto assign_results = [&](const auto& results) {
           for (size_t j = start; j < end; ++j) {
             for (int k = 0; k < fanout; ++k) {
-              auto entry = results[j - start].Get(k);
-              assignment[j * fanout + k] = static_cast<int16_t>(entry.index);
+              const int32_t leader = results[j - start].Get(k).index;
+              if (leader >= 0) {
+                assignment[j * fanout + k] = static_cast<int16_t>(leader);
+              }
             }
           }
         };
@@ -244,8 +256,10 @@ LeaderAssignment NearestLeaders(
               points, leader_dataset, query_subset, fanout);
           for (size_t j = start; j < end; ++j) {
             for (int k = 0; k < fanout; ++k) {
-              assignment[j * fanout + k] = static_cast<int16_t>(
-                  results[(j - start) * fanout + k].db_idx);
+              const uint32_t leader = results[(j - start) * fanout + k].db_idx;
+              if (leader < static_cast<uint32_t>(num_leaders)) {
+                assignment[j * fanout + k] = static_cast<int16_t>(leader);
+              }
             }
           }
         }
@@ -284,11 +298,13 @@ LeaderAssignment NearestLeaders(
   return LeaderAssignment{
       .assignment = std::move(assignment),
       .num_leaders = num_leaders,
+      .fanout = fanout,
   };
 }
 
 // Groups points in `cluster` by their assigned leader indices from `assignment`
-// and sorts each resulting sub-cluster by node ID.
+// and sorts each resulting sub-cluster by node ID. Assignments equal to
+// `num_leaders` (unpopulated top-k slots) are dropped.
 parlay::sequence<parlay::sequence<GingerNodeId>> GroupByLeaders(
     const parlay::sequence<GingerNodeId>& cluster,
     const parlay::sequence<int16_t>& assignment, int fanout, int num_leaders) {
@@ -296,8 +312,12 @@ parlay::sequence<parlay::sequence<GingerNodeId>> GroupByLeaders(
       assignment.size(), [&](size_t i) -> std::pair<int16_t, GingerNodeId> {
         return {assignment[i], cluster[i / fanout]};
       });
+  // Dropped assignments land in the extra bucket `num_leaders`, which is then
+  // popped. Filtering `pairs` first (e.g., with parlay::map_maybe) would add a
+  // pass and an allocation even when nothing is dropped.
   parlay::sequence<parlay::sequence<GingerNodeId>> clusters =
-      parlay::group_by_index(pairs, num_leaders);
+      parlay::group_by_index(pairs, num_leaders + 1);
+  clusters.pop_back();
   // parlay::group_by_index uses parallel bucket hashing which scrambles
   // element order within clusters. Sort node lists to ensure subsequent
   // sampling and splitting are deterministic and satisfy the sorted
@@ -310,11 +330,9 @@ parlay::sequence<parlay::sequence<GingerNodeId>> GroupByLeaders(
 // Randomly partitions an oversized cluster into terminal leaf clusters of size
 // at most `max_leaf_size`.
 //
-// Node IDs are shuffled pseudo-randomly to achieve balanced partitioning.
-// Note: Clusters produced by SplitClusterRandomly are terminal leaves that are
-// immediately processed by ProcessLeaf (or collected into `leaves`); they never
-// enter MergeSmallClusters or subsequent recursive partitioning, so their node
-// IDs do not need to be sorted.
+// Node IDs are shuffled pseudo-randomly to achieve balanced partitioning, then
+// each split is sorted in ascending order so all leaves preserve the sorted
+// node ID invariant required by symmetric top-k deduplication.
 parlay::sequence<parlay::sequence<GingerNodeId>> SplitClusterRandomly(
     parlay::sequence<GingerNodeId>& cluster, int depth, int pass, int seed,
     int max_leaf_size) {
@@ -327,6 +345,7 @@ parlay::sequence<parlay::sequence<GingerNodeId>> SplitClusterRandomly(
   for (size_t i = 0; i < cluster.size(); i += max_leaf_size) {
     size_t count = std::min<size_t>(max_leaf_size, cluster.size() - i);
     splits.emplace_back(cluster.begin() + i, cluster.begin() + i + count);
+    absl::c_sort(splits.back());
   }
   cluster.clear();
   return splits;
@@ -376,22 +395,36 @@ bool ShouldSplit(size_t cluster_size, size_t parent_size, int depth) {
          (depth > kConcerningDepth && cluster_size > kShrinkage * parent_size);
 }
 
+// Returns true when `PartitionCluster` splits a cluster at `depth` randomly
+// instead of by nearest leaders.
+bool SplitsRandomly(size_t cluster_size, size_t parent_size, int depth) {
+  return depth > 0 && ShouldSplit(cluster_size, parent_size, depth - 1);
+}
+
+// Groups the points of `cluster` by their nearest leaders. `leaders` returns
+// the assignment.
+parlay::sequence<parlay::sequence<GingerNodeId>> SplitByLeaders(
+    const ClusteringContext& ctx, const parlay::sequence<GingerNodeId>& cluster,
+    int depth, LeaderAssignment& leaders) {
+  leaders = NearestLeaders(ctx.points, ctx.quantizer, cluster, depth, ctx.pass,
+                           ctx.config.leader_selection(), ctx.fanout_sequence,
+                           ctx.config.seed(), ctx.config.print_stats());
+  return GroupByLeaders(cluster, leaders.assignment, leaders.fanout,
+                        leaders.num_leaders);
+}
+
 absl::StatusOr<parlay::sequence<parlay::sequence<GingerNodeId>>>
 PartitionCluster(const ClusteringContext& ctx,
                  parlay::sequence<GingerNodeId>& cluster, int depth,
                  size_t parent_size) {
   ABSL_RETURN_IF_ERROR(CheckCancelled(ctx.is_cancelled));
-  if (depth > 0 && ShouldSplit(cluster.size(), parent_size, depth - 1)) {
+  if (SplitsRandomly(cluster.size(), parent_size, depth)) {
     return SplitClusterRandomly(cluster, depth - 1, ctx.pass, ctx.config.seed(),
                                 ctx.config.max_leaf_size());
   }
-  const int fanout = ctx.Fanout(depth);
-  LeaderAssignment leaders =
-      NearestLeaders(ctx.points, ctx.quantizer, cluster, depth, ctx.pass,
-                     ctx.config.leader_selection(), ctx.fanout_sequence,
-                     ctx.config.seed(), ctx.config.print_stats());
+  LeaderAssignment leaders;
   parlay::sequence<parlay::sequence<GingerNodeId>> clusters =
-      GroupByLeaders(cluster, leaders.assignment, fanout, leaders.num_leaders);
+      SplitByLeaders(ctx, cluster, depth, leaders);
   // Eagerly free memory in the parent frame's cluster and assignment buffers
   // so that peak memory usage does not scale with the recursion depth.
   cluster.clear();
@@ -463,6 +496,24 @@ absl::Status StreamLeaves(const ClusteringContext& ctx,
       });
 }
 
+struct PendingCluster {
+  parlay::sequence<GingerNodeId> ids;
+  int depth;
+  size_t parent_size;
+};
+
+absl::Status StreamPendingClusters(const ClusteringContext& ctx,
+                                   absl::Span<PendingCluster> pending,
+                                   LeafCallback on_leaf) {
+  return parallel_for_with_status(
+      0, pending.size(),
+      [&](size_t i) -> absl::Status {
+        PendingCluster& p = pending[i];
+        return StreamLeaves(ctx, p.ids, p.depth, p.parent_size, on_leaf);
+      },
+      /*granularity=*/1);
+}
+
 // Sequentially walks the partitioning tree and groups clusters into chunks of
 // at most `chunk_budget` estimated leaf points. Clusters exceeding the budget
 // are partitioned here and their subclusters visited recursively. The budget is
@@ -472,13 +523,17 @@ absl::Status StreamLeaves(const ClusteringContext& ctx,
 class ChunkedPartitioner {
  public:
   ChunkedPartitioner(const ClusteringContext& ctx, LeafCallback on_leaf,
-                     absl::FunctionRef<void()> on_chunk_done)
-      : ctx_(ctx), on_leaf_(on_leaf), on_chunk_done_(on_chunk_done) {}
+                     float chunk_fraction,
+                     const std::function<void()>& on_chunk_done)
+      : ctx_(ctx),
+        chunk_fraction_(chunk_fraction),
+        on_leaf_(on_leaf),
+        on_chunk_done_(on_chunk_done) {}
 
   absl::Status Run(parlay::sequence<GingerNodeId>& point_ids) {
     const size_t root_replication = ctx_.MaxReplication(/*depth=*/0);
-    chunk_budget_ = ChunkBudget(point_ids.size() * root_replication,
-                                ctx_.config.robust_prune_chunk_fraction());
+    chunk_budget_ =
+        ChunkBudget(point_ids.size() * root_replication, chunk_fraction_);
     const size_t estimate =
         EstimatedLeafPoints(point_ids.size(), root_replication);
     ABSL_RETURN_IF_ERROR(
@@ -487,12 +542,6 @@ class ChunkedPartitioner {
   }
 
  private:
-  struct PendingCluster {
-    parlay::sequence<GingerNodeId> ids;
-    int depth;
-    size_t parent_size;
-  };
-
   size_t EstimatedLeafPoints(size_t size, size_t replication) const {
     return size <= ctx_.config.max_leaf_size() ? size : size * replication;
   }
@@ -524,40 +573,289 @@ class ChunkedPartitioner {
 
   absl::Status RunPending() {
     if (pending_.empty()) return absl::OkStatus();
-    ABSL_RETURN_IF_ERROR(parallel_for_with_status(
-        0, pending_.size(),
-        [&](size_t i) -> absl::Status {
-          PendingCluster& p = pending_[i];
-          return StreamLeaves(ctx_, p.ids, p.depth, p.parent_size, on_leaf_);
-        },
-        /*granularity=*/1));
-    on_chunk_done_();
+    ABSL_RETURN_IF_ERROR(
+        StreamPendingClusters(ctx_, absl::MakeSpan(pending_), on_leaf_));
+    if (on_chunk_done_ != nullptr) {
+      on_chunk_done_();
+    }
     pending_.clear();
     pending_points_ = 0;
     return absl::OkStatus();
   }
 
   const ClusteringContext& ctx_;
+  float chunk_fraction_;
   size_t chunk_budget_ = 0;
   LeafCallback on_leaf_;
-  absl::FunctionRef<void()> on_chunk_done_;
+  const std::function<void()>& on_chunk_done_;
   std::vector<PendingCluster> pending_;
   size_t pending_points_ = 0;
 };
+
+constexpr uint32_t kUnassignedSlot = std::numeric_limits<uint32_t>::max();
+
+// Groups clusters into chunks of at most `max(max_points, max_leaf_size)`
+// unique points, greedily packing overlapping subclusters that share points and
+// splitting oversized subclusters recursively.
+class PointChunkedPartitioner {
+ public:
+  PointChunkedPartitioner(const ClusteringContext& ctx, size_t max_points,
+                          ChunkStartCallback on_chunk_start,
+                          LeafCallback on_leaf, ChunkDoneCallback on_chunk_done)
+      : ctx_(ctx),
+        max_points_(std::max<size_t>(max_points, ctx.config.max_leaf_size())),
+        on_chunk_start_(on_chunk_start),
+        on_leaf_(on_leaf),
+        on_chunk_done_(on_chunk_done),
+        node_to_slot_(ctx.points.num_datapoints(), kUnassignedSlot) {}
+
+  absl::Status Run(parlay::sequence<GingerNodeId>& point_ids) {
+    ABSL_CHECK_EQ(point_ids.size(), ctx_.points.num_datapoints());
+    ABSL_RETURN_IF_ERROR(Visit(point_ids, /*depth=*/0, /*parent_size=*/0));
+    return Flush();
+  }
+
+ private:
+  // Adds the points of `cluster` that are not in the chunk yet and returns
+  // them.
+  parlay::sequence<GingerNodeId> AddNewPoints(
+      const parlay::sequence<GingerNodeId>& cluster) {
+    parlay::sequence<GingerNodeId> added = parlay::filter(
+        cluster,
+        [&](GingerNodeId u) { return node_to_slot_[u] == kUnassignedSlot; });
+    const size_t old_size = chunk_nodes_.size();
+    chunk_nodes_.resize(old_size + added.size());
+    parlay::parallel_for(0, added.size(), [&](size_t i) {
+      node_to_slot_[added[i]] = static_cast<uint32_t>(old_size + i);
+      chunk_nodes_[old_size + i] = added[i];
+    });
+    return added;
+  }
+
+  absl::Status Visit(parlay::sequence<GingerNodeId>& cluster, int depth,
+                     size_t parent_size) {
+    if (cluster.empty()) return absl::OkStatus();
+    if (cluster.size() <= max_points_) {
+      if (!pending_.empty() &&
+          cluster.size() > max_points_ - chunk_nodes_.size()) {
+        ABSL_RETURN_IF_ERROR(Flush());
+      }
+      AddNewPoints(cluster);
+      pending_.push_back({std::move(cluster), depth, parent_size});
+      return absl::OkStatus();
+    }
+    const size_t num_points = cluster.size();
+    // These splits give disjoint subclusters, so there is no overlap to pack.
+    if (ctx_.Fanout(depth) == 1 ||
+        SplitsRandomly(num_points, parent_size, depth)) {
+      ABSL_ASSIGN_OR_RETURN(
+          parlay::sequence<parlay::sequence<GingerNodeId>> subs,
+          PartitionCluster(ctx_, cluster, depth, parent_size));
+      for (parlay::sequence<GingerNodeId>& sub : subs) {
+        ABSL_RETURN_IF_ERROR(Visit(sub, depth + 1, num_points));
+      }
+      return absl::OkStatus();
+    }
+    return PackOverlapping(cluster, depth);
+  }
+
+  // Splits `cluster` by nearest leaders and packs the subclusters that fit into
+  // chunks. Larger subclusters are visited recursively.
+  absl::Status PackOverlapping(parlay::sequence<GingerNodeId>& cluster,
+                               int depth) {
+    ABSL_RETURN_IF_ERROR(CheckCancelled(ctx_.is_cancelled));
+    ABSL_RETURN_IF_ERROR(Flush());
+    const size_t num_points = cluster.size();
+    if (depth > 0) {
+      pos_in_parent_.resize(node_to_slot_.size());
+      parlay::parallel_for(0, num_points, [&](size_t j) {
+        pos_in_parent_[cluster[j]] = static_cast<uint32_t>(j);
+      });
+    }
+    LeaderAssignment leaders;
+    parlay::sequence<parlay::sequence<GingerNodeId>> subs =
+        SplitByLeaders(ctx_, cluster, depth, leaders);
+    cluster.clear();
+
+    parlay::sequence<parlay::sequence<GingerNodeId>> oversized;
+    std::vector<bool> remaining(subs.size(), false);
+    for (size_t c = 0; c < subs.size(); ++c) {
+      if (subs[c].size() > max_points_) {
+        oversized.push_back(std::move(subs[c]));
+      } else if (!subs[c].empty()) {
+        remaining[c] = true;
+      }
+    }
+
+    ABSL_RETURN_IF_ERROR(
+        PackGreedily(subs, remaining, leaders, depth, num_points));
+    leaders.assignment.clear();
+    for (parlay::sequence<GingerNodeId>& sub : oversized) {
+      ABSL_RETURN_IF_ERROR(Visit(sub, depth + 1, num_points));
+    }
+    return absl::OkStatus();
+  }
+
+  // Forms chunks from the `remaining` subclusters of a cluster with
+  // `num_points` points at `depth`. Each chunk starts with the largest
+  // subcluster and then keeps adding the fitting one that shares the largest
+  // fraction of its points with the chunk.
+  absl::Status PackGreedily(
+      parlay::sequence<parlay::sequence<GingerNodeId>>& subs,
+      std::vector<bool>& remaining, const LeaderAssignment& leaders, int depth,
+      size_t num_points) {
+    std::vector<uint32_t> overlap(subs.size(), 0);
+    parlay::sequence<parlay::sequence<GingerNodeId>> chunk;
+    auto take = [&](size_t c) {
+      remaining[c] = false;
+      AddOverlap(AddNewPoints(subs[c]), leaders, depth, overlap);
+      chunk.push_back(std::move(subs[c]));
+    };
+
+    while (true) {
+      const size_t seed = PickSeed(subs, remaining);
+      if (seed == subs.size()) break;
+      take(seed);
+      while (true) {
+        const size_t next = PickOverlapping(subs, remaining, overlap,
+                                            max_points_ - chunk_nodes_.size());
+        if (next == subs.size()) break;
+        take(next);
+      }
+      MergeSmallClusters(chunk, ctx_.config.min_leaf_size(),
+                         ctx_.config.max_leaf_size());
+      for (parlay::sequence<GingerNodeId>& sub : chunk) {
+        pending_.push_back({std::move(sub), depth + 1, num_points});
+      }
+      chunk.clear();
+      absl::c_fill(overlap, 0);
+      ABSL_RETURN_IF_ERROR(Flush());
+    }
+    return absl::OkStatus();
+  }
+
+  // Adds to `overlap[c]`, for each subcluster `c`, how many of the points in
+  // `added` it contains.
+  void AddOverlap(const parlay::sequence<GingerNodeId>& added,
+                  const LeaderAssignment& leaders, int depth,
+                  std::vector<uint32_t>& overlap) const {
+    // `parlay::histogram_by_index` divides by zero on an empty input.
+    if (added.empty()) return;
+    const int fanout = leaders.fanout;
+    // Unpopulated top-k slots (`num_leaders`) go to the extra trailing bucket.
+    auto leader = [&](size_t j) -> uint32_t {
+      const GingerNodeId u = added[j / fanout];
+      const size_t pos =
+          depth == 0 ? static_cast<size_t>(u) : pos_in_parent_[u];
+      return static_cast<uint32_t>(
+          leaders.assignment[pos * fanout + j % fanout]);
+    };
+    // NOMUTANTS -- extra unused buckets do not affect `overlap`.
+    const parlay::sequence<uint32_t> counts = parlay::histogram_by_index(
+        parlay::tabulate(added.size() * fanout, leader),
+        static_cast<uint32_t>(leaders.num_leaders + 1));
+    for (size_t c = 0; c < overlap.size(); ++c) overlap[c] += counts[c];
+  }
+
+  static size_t PickSeed(absl::Span<const parlay::sequence<GingerNodeId>> subs,
+                         const std::vector<bool>& remaining) {
+    size_t best = subs.size();
+    for (size_t c = 0; c < subs.size(); ++c) {
+      if (remaining[c] &&
+          (best == subs.size() || subs[c].size() > subs[best].size())) {
+        best = c;
+      }
+    }
+    return best;
+  }
+
+  static size_t PickOverlapping(
+      absl::Span<const parlay::sequence<GingerNodeId>> subs,
+      const std::vector<bool>& remaining, absl::Span<const uint32_t> overlap,
+      size_t room) {
+    size_t best = subs.size();
+    double best_score = 0.0;
+    for (size_t c = 0; c < subs.size(); ++c) {
+      if (!remaining[c] || overlap[c] == 0 ||
+          subs[c].size() - overlap[c] > room) {
+        continue;
+      }
+      const double score = static_cast<double>(overlap[c]) / subs[c].size();
+      if (score > best_score) {
+        best = c;
+        best_score = score;
+      }
+    }
+    return best;
+  }
+
+  absl::Status Flush() {
+    if (pending_.empty()) return absl::OkStatus();
+    on_chunk_start_(chunk_nodes_, node_to_slot_);
+    ABSL_RETURN_IF_ERROR(
+        StreamPendingClusters(ctx_, absl::MakeSpan(pending_), on_leaf_));
+    pending_.clear();
+    absl::Status status = on_chunk_done_();
+    parlay::parallel_for(0, chunk_nodes_.size(), [&](size_t i) {
+      node_to_slot_[chunk_nodes_[i]] = kUnassignedSlot;
+    });
+    chunk_nodes_.clear();
+    return status;
+  }
+
+  const ClusteringContext& ctx_;
+  size_t max_points_;
+  ChunkStartCallback on_chunk_start_;
+  LeafCallback on_leaf_;
+  ChunkDoneCallback on_chunk_done_;
+  std::vector<PendingCluster> pending_;
+  std::vector<uint32_t> node_to_slot_;
+  std::vector<uint32_t> pos_in_parent_;
+  std::vector<GingerNodeId> chunk_nodes_;
+};
+
+// Validates `point_ids` and returns the active point sequence for a pass.
+absl::StatusOr<parlay::sequence<GingerNodeId>> ValidateAndBuildActivePoints(
+    absl::Span<const GingerNodeId> point_ids, size_t num_datapoints) {
+  if (point_ids.empty()) {
+    return parlay::to_sequence(parlay::iota<GingerNodeId>(num_datapoints));
+  }
+  bool strictly_increasing = true;
+  GingerNodeId prev = -1;
+  for (const GingerNodeId id : point_ids) {
+    if (id < 0 || static_cast<size_t>(id) >= num_datapoints) {
+      return absl::InvalidArgumentError(
+          "point_ids contains an out-of-range point index.");
+    }
+    if (id <= prev) strictly_increasing = false;
+    prev = id;
+  }
+  parlay::sequence<GingerNodeId> active_points(point_ids.begin(),
+                                               point_ids.end());
+  if (!strictly_increasing) {
+    absl::c_sort(active_points);
+    if (absl::c_adjacent_find(active_points) != active_points.end()) {
+      return absl::InvalidArgumentError(
+          "point_ids must not contain duplicate point indices.");
+    }
+  }
+  return active_points;
+}
 
 template <typename ClusterFn>
 absl::Status RunPartitioningPass(const TurboQuantDatasetSoA& points,
                                  const TurboQuantCodec& quantizer,
                                  const PipnnConfig& config, int pass,
                                  const std::function<bool()>& is_cancelled,
+                                 absl::Span<const GingerNodeId> point_ids,
                                  ClusterFn cluster_fn) {
-  ABSL_DCHECK(is_cancelled != nullptr);
   ABSL_RETURN_IF_ERROR(CheckCancelled(is_cancelled));
   std::vector<int> fanout_sequence(
       config.leader_selection().fanout_sequence().begin(),
       config.leader_selection().fanout_sequence().end());
-  parlay::sequence<GingerNodeId> point_ids =
-      parlay::to_sequence(parlay::iota<GingerNodeId>(points.num_datapoints()));
+  ABSL_ASSIGN_OR_RETURN(
+      parlay::sequence<GingerNodeId> active_points,
+      ValidateAndBuildActivePoints(point_ids, points.num_datapoints()));
   std::optional<LeafStats> leaf_stats;
   if (config.print_stats()) {
     leaf_stats.emplace();
@@ -571,7 +869,7 @@ absl::Status RunPartitioningPass(const TurboQuantDatasetSoA& points,
       .pass = pass,
       .is_cancelled = is_cancelled,
   };
-  ABSL_RETURN_IF_ERROR(cluster_fn(ctx, point_ids));
+  ABSL_RETURN_IF_ERROR(cluster_fn(ctx, active_points));
   if (leaf_stats.has_value()) {
     leaf_stats->LogStats(pass);
   }
@@ -626,16 +924,35 @@ absl::Status ValidatePipnnPartitioningConfig(const PipnnConfig& config) {
   return absl::OkStatus();
 }
 
-absl::Status PartitionPointsIntoLeaves(
+absl::Status PartitionPointsIntoLeaves(const TurboQuantDatasetSoA& points,
+                                       const TurboQuantCodec& quantizer,
+                                       const PipnnConfig& config, int pass,
+                                       LeafCallback on_leaf,
+                                       const PartitionLeavesOptions& options) {
+  return RunPartitioningPass(points, quantizer, config, pass,
+                             options.is_cancelled, options.point_ids,
+                             [&](const ClusteringContext& ctx,
+                                 parlay::sequence<GingerNodeId>& point_ids) {
+                               return ChunkedPartitioner(ctx, on_leaf,
+                                                         options.chunk_fraction,
+                                                         options.on_chunk_done)
+                                   .Run(point_ids);
+                             });
+}
+
+absl::Status PartitionPointsIntoChunks(
     const TurboQuantDatasetSoA& points, const TurboQuantCodec& quantizer,
-    const PipnnConfig& config, int pass, LeafCallback on_leaf,
-    absl::FunctionRef<void()> on_chunk_done,
+    const PipnnConfig& config, int pass, size_t max_chunk_points,
+    ChunkStartCallback on_chunk_start, LeafCallback on_leaf,
+    ChunkDoneCallback on_chunk_done,
     const std::function<bool()>& is_cancelled) {
   return RunPartitioningPass(
-      points, quantizer, config, pass, is_cancelled,
+      points, quantizer, config, pass, is_cancelled, /*point_ids=*/{},
       [&](const ClusteringContext& ctx,
           parlay::sequence<GingerNodeId>& point_ids) {
-        return ChunkedPartitioner(ctx, on_leaf, on_chunk_done).Run(point_ids);
+        return PointChunkedPartitioner(ctx, max_chunk_points, on_chunk_start,
+                                       on_leaf, on_chunk_done)
+            .Run(point_ids);
       });
 }
 
@@ -646,7 +963,7 @@ PartitionPointsIntoLeaves(const TurboQuantDatasetSoA& points,
                           const std::function<bool()>& is_cancelled) {
   parlay::sequence<parlay::sequence<GingerNodeId>> leaves;
   ABSL_RETURN_IF_ERROR(RunPartitioningPass(
-      points, quantizer, config, pass, is_cancelled,
+      points, quantizer, config, pass, is_cancelled, /*point_ids=*/{},
       [&](const ClusteringContext& ctx,
           parlay::sequence<GingerNodeId>& point_ids) -> absl::Status {
         if (ctx.IsLeaf(point_ids, /*depth=*/0)) {

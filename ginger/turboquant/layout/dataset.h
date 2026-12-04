@@ -107,6 +107,11 @@ struct TurboQuantDatasetParams {
   // scoring on a smaller subset of the datapoints.
   bool always_support_4bit_precision = false;
 
+  // If true, extra-precision (4+k bit) quantization uses the per-bucket
+  // MSE-optimal uniform-grid inner codebook (`kUniformGrid<k>`) instead
+  // of the non-uniform inner codebook tables.
+  bool uniform_inner_grid = false;
+
   // TODO: Add options to allow less precision norm storage to
   // save memory. e.g., use 1 or 2 bytes for the norm, etc.
   absl::Status Validate() const {
@@ -220,13 +225,7 @@ class TurboQuantDataset {
   absl::Status ComputeDistances(const TurboQuantQuery& query,
                                 absl::Span<const int32_t> indices,
                                 absl::Span<float> scores) const {
-    if (query.dimensionality() != dimensionality()) {
-      return absl::InvalidArgumentError("Query dimensionality does not match.");
-    }
-    if (query.num_bytes_per_query() == 0) {
-      return absl::InvalidArgumentError(
-          "Query does not contain 4-bit quantized data.");
-    }
+    ABSL_RETURN_IF_ERROR(Validate4BitQuery(query));
     ABSL_ASSIGN_OR_RETURN(
         auto accessor,
         CreateScoringAccessor(indices, scores, num_datapoints()));
@@ -238,13 +237,7 @@ class TurboQuantDataset {
   absl::Status ComputeDistances(const TurboQuantQuery& query,
                                 absl::Span<const uint32_t> indices,
                                 absl::Span<float> scores) const {
-    if (query.dimensionality() != dimensionality()) {
-      return absl::InvalidArgumentError("Query dimensionality does not match.");
-    }
-    if (query.num_bytes_per_query() == 0) {
-      return absl::InvalidArgumentError(
-          "Query does not contain 4-bit quantized data.");
-    }
+    ABSL_RETURN_IF_ERROR(Validate4BitQuery(query));
     ABSL_ASSIGN_OR_RETURN(
         auto accessor,
         CreateScoringAccessor(indices, scores, num_datapoints()));
@@ -256,13 +249,7 @@ class TurboQuantDataset {
   absl::Status ComputeDistances(
       const TurboQuantQuery& query,
       absl::Span<std::pair<float, int32_t>> scores_and_indices) const {
-    if (query.dimensionality() != dimensionality()) {
-      return absl::InvalidArgumentError("Query dimensionality does not match.");
-    }
-    if (query.num_bytes_per_query() == 0) {
-      return absl::InvalidArgumentError(
-          "Query does not contain 4-bit quantized data.");
-    }
+    ABSL_RETURN_IF_ERROR(Validate4BitQuery(query));
     ABSL_ASSIGN_OR_RETURN(
         auto accessor,
         CreateScoringAccessor(scores_and_indices, num_datapoints()));
@@ -274,13 +261,7 @@ class TurboQuantDataset {
   absl::Status ComputeDistances(
       const TurboQuantQuery& query,
       absl::Span<::ginger::DistanceAndId> scores_and_indices) const {
-    if (query.dimensionality() != dimensionality()) {
-      return absl::InvalidArgumentError("Query dimensionality does not match.");
-    }
-    if (query.num_bytes_per_query() == 0) {
-      return absl::InvalidArgumentError(
-          "Query does not contain 4-bit quantized data.");
-    }
+    ABSL_RETURN_IF_ERROR(Validate4BitQuery(query));
     ABSL_ASSIGN_OR_RETURN(
         auto accessor,
         CreateScoringAccessor(scores_and_indices, num_datapoints()));
@@ -292,20 +273,10 @@ class TurboQuantDataset {
   // Computes distances for all datapoints.
   absl::Status ComputeAllDatapointsDistances(const TurboQuantQuery& query,
                                              absl::Span<float> scores) const {
-    if (query.dimensionality() != dimensionality()) {
-      return absl::InvalidArgumentError("Query dimensionality does not match.");
-    }
-    if (query.num_bytes_per_query() == 0) {
-      return absl::InvalidArgumentError(
-          "Query does not contain 4-bit quantized data.");
-    }
-    const size_t num = num_datapoints();
-    if (scores.size() != num) {
-      return absl::InvalidArgumentError(
-          "`scores` must have the same size as the number of datapoints.");
-    }
+    ABSL_RETURN_IF_ERROR(Validate4BitQuery(query));
+    ABSL_RETURN_IF_ERROR(ValidateAllScoresSize(scores));
 
-    ScoresAndIndicesContiguousRangeView accessor(0, num, scores);
+    ScoresAndIndicesContiguousRangeView accessor(0, num_datapoints(), scores);
     UnsafeComputeDistances(query, ScoringAccessor(accessor));
     return absl::OkStatus();
   }
@@ -320,12 +291,8 @@ class TurboQuantDataset {
     if (query.dimensionality() != dimensionality()) {
       return absl::InvalidArgumentError("Query dimensionality does not match.");
     }
-    const size_t num = num_datapoints();
-    if (scores.size() != num) {
-      return absl::InvalidArgumentError(
-          "`scores` must have the same size as the number of datapoints.");
-    }
-    ScoresAndIndicesContiguousRangeView accessor(0, num, scores);
+    ABSL_RETURN_IF_ERROR(ValidateAllScoresSize(scores));
+    ScoresAndIndicesContiguousRangeView accessor(0, num_datapoints(), scores);
     UnsafeComputeDistancesExtraPrecision(query, ScoringAccessor(accessor));
     return absl::OkStatus();
   }
@@ -370,6 +337,7 @@ class TurboQuantDataset {
   int quantization_bits() const { return params_.extra_bits_per_dim + 4; }
   TurboQuantDistanceMetric metric() const { return params_.metric; }
   bool normalized_datapoints() const { return params_.normalized_datapoints; }
+  bool uniform_inner_grid() const { return params_.uniform_inner_grid; }
 
   // The virtual methods to be overridden by the derived classes.
   // The implementations are encouraged to use `DISPATCH_SCORING_ACCESSOR` to
@@ -387,6 +355,25 @@ class TurboQuantDataset {
       const TurboQuantQuery& query, ScoringAccessor accessor) const = 0;
 
  private:
+  absl::Status Validate4BitQuery(const TurboQuantQuery& query) const {
+    if (query.dimensionality() != dimensionality()) {
+      return absl::InvalidArgumentError("Query dimensionality does not match.");
+    }
+    if (query.num_bytes_per_query() == 0) {
+      return absl::InvalidArgumentError(
+          "Query does not contain 4-bit quantized data.");
+    }
+    return absl::OkStatus();
+  }
+
+  absl::Status ValidateAllScoresSize(absl::Span<const float> scores) const {
+    if (scores.size() != num_datapoints()) {
+      return absl::InvalidArgumentError(
+          "`scores` must have the same size as the number of datapoints.");
+    }
+    return absl::OkStatus();
+  }
+
   TurboQuantDatasetParams params_;
 };
 

@@ -1533,5 +1533,125 @@ TEST(Top1EmptyDatabaseTest, ReturnsSentinelIndexAndMaxDistance) {
   }
 }
 
+std::vector<TopKResult> ComputeReferenceSymmetricTopK(
+    const TurboQuantDatasetSoA& points, IndexSubset subset, int k,
+    absl::Span<const float> initial_thresholds) {
+  const size_t n = subset.size();
+  if (n == 0 || k <= 0) return {};
+
+  std::vector<float> cutoffs(n, std::numeric_limits<float>::max());
+  if (!initial_thresholds.empty()) {
+    std::copy(initial_thresholds.begin(), initial_thresholds.end(),
+              cutoffs.begin());
+  }
+
+  std::vector<std::vector<TopKResult>> all_scores(n);
+  ManyToManyTurboQuantWorkspace workspace;
+  ManyToManyTurboQuantSymmetric(
+      points, subset,
+      [&](size_t q, absl::Span<const float> scores, size_t first_db_idx) {
+        for (size_t i = 0; i < scores.size(); ++i) {
+          if (scores[i] < cutoffs[q]) {
+            all_scores[q].push_back(
+                {.db_idx = static_cast<uint32_t>(first_db_idx + i),
+                 .distance = scores[i]});
+          }
+        }
+      },
+      workspace);
+
+  std::vector<TopKResult> results;
+  results.reserve(n * static_cast<size_t>(k));
+  for (size_t i = 0; i < n; ++i) {
+    auto& res = all_scores[i];
+    std::sort(res.begin(), res.end(),
+              [](const TopKResult& a, const TopKResult& b) {
+                if (a.distance != b.distance) return a.distance < b.distance;
+                return a.db_idx < b.db_idx;
+              });
+    const size_t count = std::min(static_cast<size_t>(k), res.size());
+    for (size_t j = 0; j < count; ++j) results.push_back(res[j]);
+    for (size_t j = count; j < static_cast<size_t>(k); ++j) {
+      results.push_back({.db_idx = std::numeric_limits<uint32_t>::max(),
+                         .distance = std::numeric_limits<float>::max()});
+    }
+  }
+  return results;
+}
+
+TEST(SymmetricTopKTest, DotL2AndBoundarySizes) {
+  absl::BitGen bitgen;
+  const auto vecs = GenerateRandomVectors(1300, 64, bitgen);
+  ManyToManyTopKState state;
+
+  TurboQuantCodec dot_tq(64, /*seed=*/42,
+                         TurboQuantDistanceMetric::kDotProductDistance);
+  const TurboQuantDatasetSoA dot_bp = EncodePoints(dot_tq, vecs);
+  for (size_t n : {size_t{0}, size_t{1}, size_t{2}, size_t{73}, size_t{1300}}) {
+    for (int k : {-1, 0, 1, 5, 16}) {
+      const IndexSubset subset = IndexSubset::Contiguous(0, n);
+      EXPECT_THAT(
+          ManyToManyTurboQuantSymmetricTopK(dot_bp, subset, k, state, {}),
+          ElementsAreArray(
+              ComputeReferenceSymmetricTopK(dot_bp, subset, k, {})))
+          << "n=" << n << " k=" << k;
+    }
+  }
+
+  TurboQuantCodec l2_tq(64, /*seed=*/42,
+                        TurboQuantDistanceMetric::kSquaredL2Distance);
+  const TurboQuantDatasetSoA l2_bp = EncodePoints(l2_tq, vecs);
+  const IndexSubset subset = IndexSubset::Contiguous(0, 135);
+  EXPECT_THAT(
+      ManyToManyTurboQuantSymmetricTopK(l2_bp, subset, /*k=*/12, state, {}),
+      ElementsAreArray(ComputeReferenceSymmetricTopK(l2_bp, subset, 12, {})));
+}
+
+TEST(SymmetricTopKTest, GatheredSubsetThresholdsAndStateReuse) {
+  absl::BitGen bitgen;
+  const auto vecs = GenerateRandomVectors(200, 128, bitgen);
+  TurboQuantCodec tq(128, /*seed=*/7,
+                     TurboQuantDistanceMetric::kSquaredL2Distance);
+  const TurboQuantDatasetSoA bp = EncodePoints(tq, vecs);
+
+  std::vector<int> gathered;
+  for (int i = 0; i < 200 && gathered.size() < 85; i += 2) {
+    gathered.push_back(i);
+  }
+  std::reverse(gathered.begin(), gathered.end());
+  const IndexSubset subset = IndexSubset::Gathered(gathered);
+  const int k = 10;
+
+  const std::vector<TopKResult> full_ref =
+      ComputeReferenceSymmetricTopK(bp, subset, k, {});
+  std::vector<float> thresholds(gathered.size(),
+                                std::numeric_limits<float>::max());
+  for (size_t i = 0; i < gathered.size(); ++i) {
+    if (i % 3 == 0) {
+      thresholds[i] = full_ref[i * k + 3].distance;
+    } else if (i % 7 == 0) {
+      thresholds[i] = -1e30f;
+    } else if (i % 11 == 0) {
+      thresholds[i] = std::numeric_limits<float>::infinity();
+    }
+  }
+
+  ManyToManyTopKState state;
+  const absl::Span<const TopKResult> actual =
+      ManyToManyTurboQuantSymmetricTopK(bp, subset, k, state, thresholds);
+  EXPECT_THAT(actual, ElementsAreArray(ComputeReferenceSymmetricTopK(
+                          bp, subset, k, thresholds)));
+
+  const void* results_ptr = actual.data();
+  const void* items_ptr = ManyToManyTopKStatePeer::Get(state).items.data();
+  const IndexSubset small = IndexSubset::Contiguous(0, 35);
+  const absl::Span<const TopKResult> reused =
+      ManyToManyTurboQuantSymmetricTopK(bp, small, /*k=*/5, state, {});
+  EXPECT_EQ(reused.data(), results_ptr);
+  EXPECT_EQ(ManyToManyTopKStatePeer::Get(state).items.data(), items_ptr);
+  EXPECT_THAT(reused, ElementsAreArray(
+                          ComputeReferenceSymmetricTopK(bp, small, 5, {})));
+}
+
 }  // namespace
 }  // namespace ginger
