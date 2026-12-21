@@ -89,6 +89,19 @@ and reranking starts to dominate your query time.
 
 ### 2. Graph quality and size
 
+If recall stops improving as you increase the beam size, check how many
+nodes are reachable from the entry point. PiPNN logs this count for node 0,
+the default entry point, before reordering. A search cannot visit nodes
+outside the reachable part of the graph.
+
+`RecommendGingerConfig` enables
+`pipnn_config.leader_selection.random_leader_replacement`. At each level
+with fanout greater than one, PiPNN samples 5% of points and tries to replace
+their last assigned leader with a random one. This can connect well-separated
+clusters, but it can also reduce local recall at a fixed beam size. To compare
+against nearest-leader assignments only, set the option to `false` and rebuild.
+The option defaults to `false` in a manually constructed `PipnnConfig`.
+
 The pruning threshold (`alpha` passed to `RecommendGingerConfig`) controls graph
 connectivity. Increasing it favors diverse long-range hops over redundant
 short-range edges, which helps high-recall queries converge in fewer steps.

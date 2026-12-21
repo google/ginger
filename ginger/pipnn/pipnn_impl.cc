@@ -273,7 +273,9 @@ LeaderAssignment NearestLeaders(
           std::uniform_int_distribution<int16_t> dist(0, num_leaders - 1);
           const int rand_slot = fanout - 1;
           for (size_t j = start; j < end; ++j) {
-            if (prob_dist(block_prng) >= kRandomLeaderSamplingRate) {
+            // A missing slot has no finite-distance assignment to replace.
+            if (prob_dist(block_prng) >= kRandomLeaderSamplingRate ||
+                assignment[j * fanout + rand_slot] == num_leaders) {
               continue;
             }
             const absl::Span<const int16_t> existing(&assignment[j * fanout],
