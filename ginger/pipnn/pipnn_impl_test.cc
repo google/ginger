@@ -495,21 +495,26 @@ TEST_F(PipnnImplTest, DropsLeaderSlotsWithoutFiniteDistance) {
     cfg.mutable_leader_selection()->clear_fanout_sequence();
     cfg.mutable_leader_selection()->add_fanout_sequence(fanout);
 
-    ASSERT_OK_AND_ASSIGN(
-        parlay::sequence<parlay::sequence<GingerNodeId>> leaves,
-        PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0,
-                                  {}));
+    for (const bool replace : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "random_leader_replacement=" << replace);
+      cfg.mutable_leader_selection()->set_random_leader_replacement(replace);
+      ASSERT_OK_AND_ASSIGN(
+          parlay::sequence<parlay::sequence<GingerNodeId>> leaves,
+          PartitionPointsIntoLeaves(qd.points, qd.quantizer, cfg, /*pass=*/0,
+                                    {}));
 
-    std::vector<bool> covered(num_points, false);
-    for (const parlay::sequence<GingerNodeId>& leaf : leaves) {
-      EXPECT_LE(leaf.size(), static_cast<size_t>(cfg.max_leaf_size()));
-      std::vector<GingerNodeId> ids(leaf.begin(), leaf.end());
-      std::sort(ids.begin(), ids.end());
-      EXPECT_EQ(std::adjacent_find(ids.begin(), ids.end()), ids.end())
-          << "A leaf contains the same point more than once.";
-      for (const GingerNodeId id : ids) covered[id] = true;
+      std::vector<bool> covered(num_points, false);
+      for (const parlay::sequence<GingerNodeId>& leaf : leaves) {
+        EXPECT_LE(leaf.size(), static_cast<size_t>(cfg.max_leaf_size()));
+        std::vector<GingerNodeId> ids(leaf.begin(), leaf.end());
+        std::sort(ids.begin(), ids.end());
+        EXPECT_EQ(std::adjacent_find(ids.begin(), ids.end()), ids.end())
+            << "A leaf contains the same point more than once.";
+        for (const GingerNodeId id : ids) covered[id] = true;
+      }
+      EXPECT_EQ(covered, expected_covered);
     }
-    EXPECT_EQ(covered, expected_covered);
   }
 }
 

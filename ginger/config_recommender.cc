@@ -43,9 +43,13 @@ absl::StatusOr<GingerSearcherConfig> RecommendGingerConfig(
   pipnn.set_num_passes(2);
   pipnn.mutable_robust_prune_on_the_fly();
   pipnn.mutable_prune_config()->set_alpha(robust_prune_alpha);
+  auto& leaders = *pipnn.mutable_leader_selection();
   for (const int fanout : kDefaultPipnnFanoutSequence) {
-    pipnn.mutable_leader_selection()->add_fanout_sequence(fanout);
+    leaders.add_fanout_sequence(fanout);
   }
+  // Nearest-leader assignments alone can leave well-separated clusters
+  // unreachable from the search entry point.
+  leaders.set_random_leader_replacement(true);
 
   // `scaling_storage_mode` is deliberately left unspecified. This makes
   // `GingerSearcherBuilder` pick the mode via `RecommendedScalingStorageMode`

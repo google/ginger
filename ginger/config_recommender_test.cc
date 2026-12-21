@@ -95,6 +95,8 @@ TEST_P(RecommendGingerConfigTest, BuildsAndSearches) {
                        RecommendGingerConfig(dimensionality, metric,
                                              /*robust_prune_alpha=*/1.2f));
   EXPECT_TRUE(config.pipnn_config().has_robust_prune_on_the_fly());
+  EXPECT_TRUE(
+      config.pipnn_config().leader_selection().random_leader_replacement());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<GingerSearcher> searcher,
       GingerSearcherBuilder(config).AddDataset(dataset).Build());
@@ -115,6 +117,36 @@ INSTANTIATE_TEST_SUITE_P(WithAndWithoutPca, RecommendGingerConfigTest,
                          ::testing::Combine(::testing::Values(128, 768),
                                             ::testing::Values(SQUARED_L2,
                                                               DOT_PRODUCT)));
+
+TEST(RecommendGingerConfigConnectivityTest, SearchesAcrossSeparatedClusters) {
+  ginger::internal::ParallelSchedulerReference scheduler(4);
+  constexpr GingerNodeId kClusterSize = 1024;
+  constexpr int kDim = 64;
+  auto dataset = CreateLowRankDataset(2 * kClusterSize, kDim, /*rank=*/0,
+                                      /*normalize=*/false);
+  for (GingerNodeId i = 0; i < 2 * kClusterSize; ++i) {
+    dataset->get<float>(i)[0] = i < kClusterSize ? -1.0f : 1.0f;
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      GingerSearcherConfig config,
+      RecommendGingerConfig(kDim, SQUARED_L2, kDefaultRobustPruneAlpha));
+  // Keep small leaves separate so merging cannot bridge the two clusters.
+  config.mutable_pipnn_config()->set_min_leaf_size(1);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GingerSearcher> searcher,
+      GingerSearcherBuilder(config).AddDataset(dataset).Build());
+
+  // The entry point is in the first cluster. Search for a point in the second.
+  const auto options =
+      searcher->DefaultSearchOptions(/*num_neighbors=*/1, /*beam_size=*/256);
+  ASSERT_OK_AND_ASSIGN(
+      const std::vector<DistanceAndId> neighbors,
+      searcher->FindNeighbors(std::as_const(*dataset).get<float>(kClusterSize),
+                              options));
+  ASSERT_THAT(neighbors, SizeIs(1));
+  EXPECT_GE(neighbors.front().id, kClusterSize);
+}
 
 TEST(RecommendGingerConfigValidationTest, RejectsInvalidArguments) {
   EXPECT_THAT(RecommendGingerConfig(/*dimensionality=*/0, SQUARED_L2,
